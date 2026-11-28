@@ -134,6 +134,7 @@ class ContentFreeStateTests(BucketCase):
         self.assertNotIn("repair_draft", failure)
         self.assertEqual(failure["diagnostics"][0], {
             "owner": "palomar", "code": "palomar.workflow_incomplete", "stage": "build", "retryable": True,
+            "repairable": False,
         })
         stored = self.r2.objects[failure["text"]["key"]]
         self.assertIn(CANARY, stored.decode())
@@ -204,6 +205,66 @@ class ContentFreeStateTests(BucketCase):
         self.assertTrue(writes)
         for _path, value in writes:
             self.assertNotIn(CANARY, json.dumps(value))
+
+    def renderability_error(self):
+        return cli.SubmitterRenderabilityError(
+            CANARY,
+            diagnostics=[{
+                "code": "challenge.anchor_unrenderable", "stage": "render", "owner": "submitter",
+                "summary": CANARY, "explanation": CANARY, "next_action": CANARY,
+                "location": {"path": CANARY, "line": 3}, "field": "project.name",
+                "retryable": False, "repairable": True,
+            }],
+            run_id=202, run_url=RUNS_URL,
+        )
+
+    def test_a_confidential_renderability_failure_writes_no_prose_to_state(self):
+        writes = []
+        with mock.patch.object(
+            cli, "put_state", side_effect=lambda _path, value, *_a, **_k: writes.append(value)
+        ):
+            cli.record_renderability_failure(
+                confidential_record(status="awaiting-review"), self.renderability_error()
+            )
+        written = writes[-1]
+        self.assertNotIn(CANARY, json.dumps(written))
+        failure = written["failure"]
+        self.assertEqual(failure["diagnostics"], [{
+            "code": "challenge.anchor_unrenderable", "stage": "render", "owner": "submitter",
+            "retryable": False, "repairable": False,
+        }])
+        stored = self.r2.objects[failure["text"]["key"]]
+        self.assertEqual(failure["text"]["sha256"], hashlib.sha256(stored).hexdigest())
+        self.assertIn(CANARY, json.loads(stored)["failure"]["diagnostics"][0]["summary"])
+
+    def test_an_already_redacted_failure_is_stored_once(self):
+        record = confidential_record()
+        failure = cli.redacted_confidential_failure(record, self.failure())
+        before = dict(self.r2.objects)
+        fields = cli.redacted_confidential_fields(record, {"failure": failure})
+        self.assertIs(fields["failure"], failure)
+        self.assertEqual(self.r2.objects, before)
+
+    def test_a_redacted_diagnostic_is_never_repairable(self):
+        """State refuses `repairable: true` without a `field`, which redaction drops."""
+        failure = self.failure()
+        failure["diagnostics"][0].update(owner="submitter", repairable=True, field="project.name")
+        redacted = cli.redacted_confidential_failure(confidential_record(), failure)
+        self.assertNotIn("field", redacted["diagnostics"][0])
+        self.assertIs(redacted["diagnostics"][0]["repairable"], False)
+
+    def test_a_public_renderability_failure_is_unchanged(self):
+        writes = []
+        with mock.patch.object(
+            cli, "put_state", side_effect=lambda _path, value, *_a, **_k: writes.append(value)
+        ):
+            cli.record_renderability_failure(
+                {**public_record(), "status": "awaiting-review"}, self.renderability_error()
+            )
+        diagnostic = writes[-1]["failure"]["diagnostics"][0]
+        self.assertEqual(diagnostic["summary"], CANARY)
+        self.assertNotIn("text", writes[-1]["failure"])
+        self.assertEqual(self.r2.calls, [])
 
     def test_public_error_strings_are_unchanged(self):
         writes = []

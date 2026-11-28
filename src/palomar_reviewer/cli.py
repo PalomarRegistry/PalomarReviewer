@@ -3487,9 +3487,13 @@ def redacted_confidential_failure(state: dict[str, Any], failure: dict[str, Any]
     redacted = copy.deepcopy(failure)
     redacted.pop("repair_draft", None)
     diagnostics = redacted.get("diagnostics") or []
+    # Without its `field` a diagnostic cannot name what a repair would change,
+    # and State refuses `repairable: true` without one; there is no public
+    # repair for a confidential submission anyway.
     redacted["diagnostics"] = [
-        {key: value for key, value in item.items()
-         if key not in operator_notifications.REDACTED_DIAGNOSTIC_FIELDS}
+        {**{key: value for key, value in item.items()
+            if key not in operator_notifications.REDACTED_DIAGNOSTIC_FIELDS},
+         "repairable": False}
         if isinstance(item, dict) else item
         for item in diagnostics
     ]
@@ -3504,7 +3508,14 @@ def redacted_confidential_fields(state: dict[str, Any], fields: dict[str, Any]) 
     text built from exceptions, which can quote paths, declarations and
     renderer output. They go to the private bucket and are written as null,
     with the object recorded as `confidential.error_text`.
+
+    A `failure` not yet redacted (one without a `text` pointer, such as a
+    renderability failure) is redacted here, so no caller can write its
+    prose to State by forgetting to.
     """
+    failure = fields.get("failure")
+    if isinstance(failure, dict) and "text" not in failure:
+        fields = {**fields, "failure": redacted_confidential_failure(state, failure)}
     text = {field: fields[field] for field in CONFIDENTIAL_ERROR_FIELDS if fields.get(field)}
     failure = fields.get("registration_failure")
     if isinstance(failure, dict) and failure.get("detail"):
