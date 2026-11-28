@@ -378,6 +378,22 @@ class FailureLogTests(unittest.TestCase):
                       output.getvalue())
 
 
+class RegistrationSelectionTests(unittest.TestCase):
+    def test_a_confidential_submission_is_never_selected_for_registration(self):
+        consented = {"status": "review-ready", "registration_consent": True, "review_schema_version": 3}
+        rows = [
+            confidential_record(**consented),
+            confidential_record(id="c0nf1d3nt1a2", registration_pr=7, **consented),
+            {**public_record(), "id": "pub11pub11pu", **consented},
+        ]
+        with mock.patch.object(cli, "open_submissions", return_value=rows), mock.patch.object(
+            cli, "_delivered_review_needs_rerun", return_value=False
+        ):
+            to_review, to_register, to_finalize, _exhausted, _cooling = cli.submissions_needing_work()
+        self.assertEqual([row["id"] for row in to_register], ["pub11pub11pu"])
+        self.assertEqual((to_review, to_finalize), ([], []))
+
+
 class WithdrawalTests(BucketCase):
     def test_a_withdrawn_submission_is_left_out_of_the_pass_but_kept_queued(self):
         self.withdraw()

@@ -8615,6 +8615,10 @@ def submissions_needing_work() -> tuple[
         elif status == "review-ready":
             if _delivered_review_needs_rerun(record):
                 to_review.append(record)
+            elif record.get("visibility", "public") != "public":
+                # A confidential submission is never registered: the Server
+                # holds it once its review passes, and refuses `/register`.
+                continue
             elif record.get("registration_consent") is True:
                 if record.get("registration_pr"):
                     to_finalize.append(record)
