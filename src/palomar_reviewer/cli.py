@@ -29,10 +29,11 @@ import jsonschema
 import yaml
 from ruamel.yaml import YAML
 
-from . import alert_recovery, resource_failover, workflow_recovery
+from . import alert_recovery, private_bucket, resource_failover, workflow_recovery
 from . import authorization as registration_authorization
 from . import broker as model_broker
 from . import checkpoint as registration_checkpoint
+from . import confidential as confidential_mode
 from . import engine as engine_execution
 from . import mechanical as mechanical_evidence
 from . import operator_alerts as operator_notifications
@@ -2122,9 +2123,7 @@ def validate_renderability_receipt(
     ):
         raise ReviewerError("saved renderability receipt has an invalid rendered_at")
     if not isinstance(value.get("workflow_url"), str) or not re.fullmatch(
-        rf"https://github\.com/{re.escape(mechanical_evidence.SUBMISSION_REPO)}"
-        r"/actions/runs/[1-9][0-9]*",
-        value["workflow_url"],
+        render_origin(mechanical).run_url_pattern(), value["workflow_url"],
     ):
         raise ReviewerError("saved renderability receipt has an invalid workflow_url")
     if value != expected_receipt:
@@ -2178,12 +2177,58 @@ def validate_render_result(result: Path, mechanical: dict[str, Any]) -> tuple[di
         raise ReviewerError("render result has no valid rendered_at timestamp")
     workflow_url = report.get("workflow_url")
     if not isinstance(workflow_url, str) or not re.fullmatch(
-        rf"https://github\.com/{re.escape(mechanical_evidence.SUBMISSION_REPO)}"
-        r"/actions/runs/[1-9][0-9]*",
-        workflow_url,
+        render_origin(mechanical).run_url_pattern(), workflow_url,
     ):
-        raise ReviewerError("render result has no valid PalomarSubmission workflow URL")
+        raise ReviewerError("render result has no valid workflow URL for this submission's runs")
+    if "run_repository" in report and report["run_repository"] != render_origin(mechanical).repository:
+        raise ReviewerError("render result names a different run repository than its run")
     return report, bundle
+
+
+def render_origin(mechanical: dict[str, Any]) -> confidential_mode.RunOrigin:
+    """A Challenge is rendered where it was verified.
+
+    The mechanical report's run was already bound to the submission's
+    visibility, so its repository decides where the render must run too.
+    """
+    return confidential_mode.origin_for_url(mechanical.get("workflow_url"))
+
+
+def confidential_render_pipeline_commit(run_id: int | str) -> str:
+    """The PalomarSubmission commit a confidential render run called, after checking its caller."""
+    document = json.loads(gh(["api", f"repos/{confidential_mode.RUNS_REPO}/actions/runs/{run_id}"]))
+    if not isinstance(document, dict) or document.get("event") != "workflow_dispatch":
+        raise RenderRequestError("confidential render run was not workflow-dispatched")
+    caller = confidential_mode.validate_caller_run(
+        document, confidential_mode.CONFIDENTIAL_ORIGIN.render_workflow
+    )
+    validate_workflow_commit_on_main({}, head_sha=caller.pipeline_commit)
+    return caller.pipeline_commit
+
+
+def render_commit_for(run_data: dict[str, Any], origin: confidential_mode.RunOrigin) -> str:
+    """The renderer commit a run's result must name.
+
+    A public render runs PalomarSubmission itself, so that is the run's head.
+    A confidential caller's head is its own commit; the renderer is the
+    PalomarSubmission commit it called.
+    """
+    if origin.confidential:
+        return confidential_render_pipeline_commit(run_data["databaseId"])
+    return run_data.get("headSha")
+
+
+def new_render_request_id(submission_id: Any, *, confidential: bool) -> str:
+    """A fresh render request id: 32 lowercase hex characters either way.
+
+    A public request is a plain random UUID, as it always was. A confidential
+    one starts with `confidential.render_request_prefix(submission_id)` and
+    keeps 80 random bits, so State's cleanup job can find its render runs by
+    title after a withdrawal has scrubbed the record.
+    """
+    if not confidential:
+        return uuid.uuid4().hex
+    return confidential_mode.render_request_prefix(submission_id) + uuid.uuid4().hex[:20]
 
 
 def request_render(
@@ -2205,15 +2250,19 @@ def request_render(
                 "pending rendering request does not match the accepted source and profile"
             )
         request_id = pending_render["request_id"]
-    else:
-        request_id = uuid.uuid4().hex
     challenge = mechanical["challenge"]
+    origin = render_origin(mechanical)
+    if pending_render is None:
+        request_id = new_render_request_id(
+            (mechanical.get("submission") or {}).get("submission_id"),
+            confidential=origin.confidential,
+        )
     dispatch = [
         "workflow",
         "run",
-        RENDER_WORKFLOW,
+        origin.render_workflow,
         "--repo",
-        mechanical_evidence.SUBMISSION_REPO,
+        origin.repository,
         "-f",
         f"repository={mechanical['source']['repository']}",
         "-f",
@@ -2243,12 +2292,14 @@ def request_render(
     # An omitted dispatch input selects the catalogue's current default,
     # which can differ from the accepted report's inherited/legacy profile.
     dispatch.extend(["-f", f"execution_profile={profile}"])
-    expected_title = (
-        f"Render {mechanical['source']['repository']}@{mechanical['source']['commit']} [{request_id}]"
-    )
+    if origin.confidential:
+        dispatch.extend(confidential_render_inputs(mechanical))
+    expected_titles = origin.render_titles(mechanical, request_id)
     run_data: dict[str, Any] | None = None
     if pending_render is not None:
-        run_data = resume_render(pending_render, expected_title, dispatch, save_pending_render)
+        run_data = resume_render(
+            pending_render, expected_titles, dispatch, save_pending_render, origin=origin
+        )
         if run_data.get("status") != "completed":
             raise RenderPending(f"Render workflow remains {run_data.get('status')}: {run_data['url']}")
     else:
@@ -2261,9 +2312,9 @@ def request_render(
                     "run",
                     "list",
                     "--repo",
-                    mechanical_evidence.SUBMISSION_REPO,
+                    origin.repository,
                     "--workflow",
-                    RENDER_WORKFLOW,
+                    origin.render_workflow,
                     "--event",
                     "workflow_dispatch",
                     "--limit",
@@ -2273,7 +2324,9 @@ def request_render(
                 ]
             )
         )
-        run_data = next((item for item in runs if item.get("displayTitle") == expected_title), None)
+        run_data = next(
+            (item for item in runs if item.get("displayTitle") in expected_titles), None
+        )
         if run_data is not None:
             break
         time.sleep(5)
@@ -2291,7 +2344,7 @@ def request_render(
             "watch",
             run_id,
             "--repo",
-            mechanical_evidence.SUBMISSION_REPO,
+            origin.repository,
             "--exit-status",
             "--interval",
             "120",
@@ -2304,7 +2357,7 @@ def request_render(
         # continues. Its exit status is not a rendering verdict. Reconcile one
         # authoritative run snapshot before looking for a failure artifact.
         observed = json.loads(gh([
-            "run", "view", run_id, "--repo", mechanical_evidence.SUBMISSION_REPO,
+            "run", "view", run_id, "--repo", origin.repository,
             "--json", "status,conclusion,headSha,url",
         ]))
         if observed.get("headSha") != run_data.get("headSha") or observed.get("url") != run_data.get("url"):
@@ -2318,7 +2371,9 @@ def request_render(
         if observed.get("conclusion") == "success":
             watched = subprocess.CompletedProcess(watched.args, 0, watched.stdout, watched.stderr)
     if watched.returncode:
-        failure_report = render_failure_report(work, run_id, request_id)
+        failure_report = render_failure_report(
+            work, run_id, request_id, repository=origin.repository
+        )
         reported_errors = failure_report.get("errors") if failure_report is not None else None
         problems = reported_errors if isinstance(reported_errors, list) else []
         if problems:
@@ -2337,12 +2392,17 @@ def request_render(
             deterministic = False
         if failure_report is not None:
             raw_diagnostics = failure_report.get("diagnostics")
+            try:
+                expected_renderer = render_commit_for(run_data, origin)
+            except (ReviewerError, ValueError):
+                expected_renderer = None
             trusted_binding = (
                 # Render results of schema 2 (landrun) and 3 (bubblewrap) fail
                 # the same way and carry the same diagnostics.
-                failure_report.get("schema_version") in {2, 3}
+                expected_renderer is not None
+                and failure_report.get("schema_version") in {2, 3}
                 and failure_report.get("source") == expected_render_source(mechanical)
-                and failure_report.get("renderer_commit") == run_data.get("headSha")
+                and failure_report.get("renderer_commit") == expected_renderer
                 and failure_report.get("workflow_url") == run_data.get("url")
                 and failure_report.get("diagnostics_schema_version") == DIAGNOSTICS_SCHEMA_VERSION
             )
@@ -2393,7 +2453,7 @@ def request_render(
             "download",
             run_id,
             "--repo",
-            mechanical_evidence.SUBMISSION_REPO,
+            origin.repository,
             "--name",
             f"challenge-render-{request_id}",
             "--dir",
@@ -2407,16 +2467,49 @@ def request_render(
         raise RenderRequestError(f"downloaded render result is invalid: {error}") from error
     if not isinstance(report, dict):
         raise RenderRequestError("downloaded render report must be a JSON object")
-    if report.get("renderer_commit") != run_data.get("headSha"):
+    if report.get("renderer_commit") != render_commit_for(run_data, origin):
         raise RenderRequestError("downloaded render result does not match its workflow commit")
     if report.get("workflow_url") != run_data.get("url"):
         raise RenderRequestError("downloaded render result does not match its workflow run")
     return download
 
 
+CONFIDENTIAL_SOURCE_URL_SECONDS = 86400
+CONFIDENTIAL_TOMBSTONE_URL_SECONDS = 604800
+
+
+def confidential_render_inputs(mechanical: dict[str, Any]) -> list[str]:
+    """What a confidential render reads instead of the repository.
+
+    A 24-hour presigned read of the Server's tarball (runs can queue) and its
+    digest, and a seven-day presigned read of the tombstone (SigV4's maximum,
+    so it outlives the longest job), which the run checks before it starts and
+    before each upload (404 means not withdrawn). The Server passes the same
+    three to verify.yml (part 11.4). The repository
+    and commit are still passed, as identity only.
+    """
+    submission_id = mechanical["submission"]["submission_id"]
+    digest = mechanical.get("source_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise RenderRequestError("confidential mechanical report names no source tarball digest")
+    bucket = confidential_bucket()
+    if bucket.withdrawn(submission_id):
+        raise RenderRequestError(f"confidential submission {submission_id} has been withdrawn")
+    return [
+        "-f", "source_url=" + bucket.presign(
+            private_bucket.source_key(submission_id), CONFIDENTIAL_SOURCE_URL_SECONDS
+        ),
+        "-f", f"source_sha256={digest}",
+        "-f", "tombstone_url=" + bucket.presign(
+            private_bucket.tombstone_key(submission_id), CONFIDENTIAL_TOMBSTONE_URL_SECONDS
+        ),
+    ]
+
+
 def resume_render(
-    pending: dict[str, Any], expected_title: str, dispatch: list[str],
+    pending: dict[str, Any], expected_titles: tuple[str, ...], dispatch: list[str],
     save: Callable[[dict[str, Any]], None],
+    *, origin: confidential_mode.RunOrigin = confidential_mode.PUBLIC_ORIGIN,
 ) -> dict[str, Any]:
     """Recover a durable dispatch before making any new side effect.
 
@@ -2432,15 +2525,15 @@ def resume_render(
             ):
                 raise ValueError("pending rendering run is invalid")
             observed = json.loads(gh([
-                "api", f"repos/{mechanical_evidence.SUBMISSION_REPO}/actions/runs/{pinned['id']}",
+                "api", f"repos/{origin.repository}/actions/runs/{pinned['id']}",
             ]))
             if (
                 observed.get("id") != pinned["id"]
                 or observed.get("html_url") != pinned.get("url")
                 or observed.get("head_sha") != pinned.get("head_sha")
-                or observed.get("display_title") != expected_title
+                or observed.get("display_title") not in expected_titles
                 or observed.get("event") != "workflow_dispatch"
-                or observed.get("path") != f".github/workflows/{RENDER_WORKFLOW}"
+                or observed.get("path") != f".github/workflows/{origin.render_workflow}"
             ):
                 raise ValueError("pending rendering workflow identity changed")
             return {
@@ -2449,8 +2542,8 @@ def resume_render(
                 "conclusion": observed.get("conclusion"),
             }
         runs = json.loads(gh([
-            "run", "list", "--repo", mechanical_evidence.SUBMISSION_REPO,
-            "--workflow", RENDER_WORKFLOW, "--event", "workflow_dispatch",
+            "run", "list", "--repo", origin.repository,
+            "--workflow", origin.render_workflow, "--event", "workflow_dispatch",
             "--limit", "1000", "--created", f">={pending['created_at']}",
             "--json", "databaseId,displayTitle,status,conclusion,url,headSha",
         ]))
@@ -2458,14 +2551,14 @@ def resume_render(
         raise RenderPending(f"Could not observe the durable render request: {error}") from error
     except (ValueError, KeyError, TypeError) as error:
         raise RenderRequestError(f"invalid pending rendering metadata: {error}") from error
-    matching = [item for item in runs if item.get("displayTitle") == expected_title]
+    matching = [item for item in runs if item.get("displayTitle") in expected_titles]
     if matching:
         # Same request after an ambiguous dispatch: keep the earliest run.
         observed = min(matching, key=lambda item: item["databaseId"])
         identifier = observed.get("databaseId")
         if (
             type(identifier) is not int or identifier <= 0
-            or observed.get("url") != f"https://github.com/{mechanical_evidence.SUBMISSION_REPO}/actions/runs/{identifier}"
+            or observed.get("url") != origin.run_url(identifier)
             or not re.fullmatch(r"[0-9a-f]{40}", str(observed.get("headSha", "")))
         ):
             raise RenderRequestError("discovered rendering workflow identity is invalid")
@@ -2494,8 +2587,12 @@ def ensure_challenge_renderable(
     prior_renderability: dict[str, Any] | None = None,
     pending_render: dict[str, Any] | None = None,
     save_pending_render: Callable[[dict[str, Any]], None] | None = None,
+    state: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
-    """Require render anchors before review and retain the validated bundle."""
+    """Require render anchors before review and retain the validated bundle.
+
+    ``state`` lets a confidential submission refuse any public render path.
+    """
     cached = work / "render-result"
     if cached.is_dir() and not cached.is_symlink():
         try:
@@ -2505,7 +2602,7 @@ def ensure_challenge_renderable(
     elif cached.exists() or cached.is_symlink():
         cached.unlink()
     restored = (
-        restore_reviewed_render(work, mechanical, prior_renderability)
+        restore_reviewed_render(work, mechanical, prior_renderability, state=state)
         if prior_renderability is not None else None
     )
     if restored is not None:
@@ -2536,7 +2633,8 @@ def ensure_challenge_renderable(
 
 
 def restore_reviewed_render(
-    work: Path, mechanical: dict[str, Any], receipt: dict[str, Any]
+    work: Path, mechanical: dict[str, Any], receipt: dict[str, Any],
+    *, state: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path] | None:
     """Recover the exact reviewed artifact before dispatching another render.
 
@@ -2546,14 +2644,22 @@ def restore_reviewed_render(
     """
     checked = validate_renderability_receipt(receipt, mechanical)
     assert checked is not None
+    origin = render_origin(mechanical)
+    if origin.confidential:
+        # Confidential evidence is never read back from Actions or State. Until
+        # it is kept in Palomar's private object store, the render is rebuilt
+        # in the private caller from the same accepted source.
+        return None
     run_id = checked["workflow_url"].rsplit("/", 1)[1]
     metadata = json.loads(gh([
-        "run", "view", run_id, "--repo", mechanical_evidence.SUBMISSION_REPO,
+        "run", "view", run_id, "--repo", origin.repository,
         "--json", "status,conclusion,headSha,url,displayTitle",
     ]))
+    # PalomarSubmission's render run name no longer names the source; a
+    # receipt from before that change carries the old title.
     title = re.fullmatch(
-        rf"Render {re.escape(mechanical['source']['repository'])}@"
-        rf"{re.escape(mechanical['source']['commit'])} \[([0-9a-f]{{32}})\]",
+        rf"Render (?:challenge|{re.escape(mechanical['source']['repository'])}@"
+        rf"{re.escape(mechanical['source']['commit'])}) \[([0-9a-f]{{32}})\]",
         str(metadata.get("displayTitle", "")),
     )
     if (
@@ -2567,7 +2673,7 @@ def restore_reviewed_render(
         shutil.rmtree(destination)
     destination.mkdir(parents=True)
     downloaded = run([
-        "gh", "run", "download", run_id, "--repo", mechanical_evidence.SUBMISSION_REPO,
+        "gh", "run", "download", run_id, "--repo", origin.repository,
         "--name", f"challenge-render-{title.group(1)}", "--dir", str(destination),
     ], check=False)
     if downloaded.returncode:
@@ -2591,8 +2697,13 @@ def registration_render_result(
     work: Path,
     mechanical: dict[str, Any],
     prior_renderability: dict[str, Any] | None,
+    *,
+    state: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
-    """Select registration render evidence without violating dry-run purity."""
+    """Select registration render evidence without violating dry-run purity.
+
+    A confidential submission never restores a render from Actions.
+    """
     if args.render_result:
         candidate = Path(args.render_result).expanduser().resolve()
         return validate_render_result(candidate, mechanical)
@@ -2605,11 +2716,11 @@ def registration_render_result(
             )
         return validate_render_result(cached, mechanical)
     if prior_renderability is not None:
-        restored = restore_reviewed_render(work, mechanical, prior_renderability)
+        restored = restore_reviewed_render(work, mechanical, prior_renderability, state=state)
         if restored is not None:
             return restored
     try:
-        return ensure_challenge_renderable(work, mechanical)
+        return ensure_challenge_renderable(work, mechanical, state=state)
     except SubmitterRenderabilityError as error:
         if prior_renderability is None:
             raise
@@ -2626,6 +2737,7 @@ def download_mechanical_artifact(
     destination: Path,
     *,
     mode: str = "full",
+    repository: str = mechanical_evidence.SUBMISSION_REPO,
 ) -> Path:
     if destination.exists():
         shutil.rmtree(destination)
@@ -2644,7 +2756,7 @@ def download_mechanical_artifact(
             "download",
             str(run_id),
             "--repo",
-            mechanical_evidence.SUBMISSION_REPO,
+            repository,
             "--name",
             f"{artifact}-{submission_id}",
             "--dir",
@@ -2671,8 +2783,12 @@ def validate_trusted_mechanical_artifact(
 def validate_workflow_commit_on_main(
     run_data: dict[str, Any], *, head_sha: str | None = None
 ) -> None:
-    """Require a recorded Submission workflow commit to remain on main's lineage."""
-    workflow_commit = head_sha or run_data.get("headSha")
+    """Require a recorded Submission workflow commit to remain on main's lineage.
+
+    For a confidential run that is the PalomarSubmission commit its caller
+    called, not the caller's own commit.
+    """
+    workflow_commit = head_sha or run_data.get("pipelineCommit") or run_data.get("headSha")
     if not isinstance(workflow_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", workflow_commit):
         raise ReviewerError("verification run has no valid workflow commit")
     comparison = gh(
@@ -2695,6 +2811,7 @@ def normalized_submission_run(
     mode: str = "full",
     conclusion: str | None = "success",
     execution_attempt: str | None = None,
+    origin: confidential_mode.RunOrigin = confidential_mode.PUBLIC_ORIGIN,
 ) -> dict[str, Any]:
     """Check every trust property of a run document and put it in run_data shape.
 
@@ -2712,13 +2829,7 @@ def normalized_submission_run(
     # submission <id>" here, and the workflow's identity comes from the path.
     if mode not in {"preflight", "full", "correction"}:
         raise ReviewerError(f"submission run mode {mode!r} is not recognized")
-    title = (
-        f"Preflight submission {submission_id}"
-        if mode == "preflight"
-        else f"Validate registry correction {submission_id}"
-        if mode == "correction"
-        else f"Verify submission {submission_id}"
-    )
+    title = origin.verify_title(submission_id, mode)
     if execution_attempt is not None:
         if not re.fullmatch(r"[0-9a-f]{32}", execution_attempt):
             raise ReviewerError("invalid execution attempt identity")
@@ -2729,7 +2840,7 @@ def normalized_submission_run(
     if not isinstance(returned, int) or isinstance(returned, bool) or returned != recorded:
         raise ReviewerError(f"{refusal} has id {returned!r}, not {recorded!r}")
     expected = {
-        "path": f".github/workflows/{VERIFY_WORKFLOW}",
+        "path": f".github/workflows/{origin.verify_workflow}",
         "name": title,
         "display_title": title,
         "head_branch": "main",
@@ -2756,9 +2867,16 @@ def normalized_submission_run(
             raise ReviewerError(f"{refusal} has no {field} timestamp")
     # Derived rather than trusted: everything downstream binds the report and
     # the record to this string, so it has to be the run that was asked for.
-    url = f"https://github.com/{mechanical_evidence.SUBMISSION_REPO}/actions/runs/{recorded}"
+    url = origin.run_url(recorded)
     if document.get("html_url") != url:
         raise ReviewerError(f"{refusal} does not carry its own run URL")
+    confidential_fields: dict[str, Any] = {}
+    if origin.confidential:
+        caller = confidential_mode.validate_caller_run(document, origin.verify_workflow)
+        confidential_fields = {
+            "repository": origin.repository,
+            "pipelineCommit": caller.pipeline_commit,
+        }
     return {
         "databaseId": recorded,
         "displayTitle": document["display_title"],
@@ -2775,7 +2893,14 @@ def normalized_submission_run(
         "url": url,
         "createdAt": document["created_at"],
         "updatedAt": document["updated_at"],
+        **confidential_fields,
     }
+
+
+def confidential_repository(state: dict[str, Any]) -> dict[str, str]:
+    """The download keyword for a confidential run; public runs keep the default."""
+    origin = confidential_mode.run_origin(state)
+    return {"repository": origin.repository} if origin.confidential else {}
 
 
 def normalized_verification_run(document: Any, recorded: int, submission_id: str) -> dict[str, Any]:
@@ -2801,6 +2926,7 @@ def trusted_submission_run(
     for it again bought no trust and could only lose the run.
     """
     submission_id = state["id"]
+    origin = confidential_mode.run_origin(state)
     run_field = "preflight_run" if mode == "preflight" else "run"
     recorded = (state.get(run_field) or {}).get("id")
     if not isinstance(recorded, int) or isinstance(recorded, bool) or recorded < 1:
@@ -2812,7 +2938,7 @@ def trusted_submission_run(
         [
             "gh",
             "api",
-            f"repos/{mechanical_evidence.SUBMISSION_REPO}/actions/runs/{recorded}",
+            f"repos/{origin.repository}/actions/runs/{recorded}",
         ],
         check=False,
     )
@@ -2820,7 +2946,7 @@ def trusted_submission_run(
         detail = (proc.stderr or proc.stdout).strip()[-2000:] or "no detail reported"
         raise ReviewerError(
             f"run {recorded}, which the server recorded for {submission_id}, could not be "
-            f"read from {mechanical_evidence.SUBMISSION_REPO}: {detail}"
+            f"read from {origin.repository}: {detail}"
         )
     try:
         document = json.loads(proc.stdout)
@@ -2836,6 +2962,7 @@ def trusted_submission_run(
         mode=mode,
         conclusion=conclusion,
         execution_attempt=(state.get("execution") or {}).get("attempt"),
+        origin=origin,
     )
     if conclusion is None and normalized.get("conclusion") == "success":
         raise ReviewerError(f"recorded failed {mode} run {recorded} unexpectedly succeeded")
@@ -2861,7 +2988,8 @@ def mechanical_report(
         # this wrapper to audit full-verification ancestry and artifact trust.
         run_data = trusted_verification_run(state)
         report_path = download_mechanical_artifact(
-            run_data["databaseId"], submission_id, download_root
+            run_data["databaseId"], submission_id, download_root,
+            **confidential_repository(state),
         )
     try:
         report = load_json(report_path)
@@ -3197,6 +3325,7 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
     if reporting not in {"preflight-reporting", "verification-reporting"}:
         return state
     mode = "preflight" if reporting == "preflight-reporting" else "full"
+    run_repository = confidential_mode.run_origin(state).repository
     run_data: dict[str, Any] | None = None
     phase = "preparation" if mode == "preflight" else "verification"
     trusted_metadata = False
@@ -3208,8 +3337,9 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
         report_path = download_mechanical_artifact(
             run_data["databaseId"],
             state["id"],
-            root / state["id"] / f"{mode}-failure",
+            submission_workspace(root, state["id"], state) / f"{mode}-failure",
             mode=mode,
+            **confidential_repository(state),
         )
         failure_report = load_json(report_path)
         workflow_recovery.validate_execution_binding(failure_report, state)
@@ -3230,7 +3360,7 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
                 # report even after a hard job deadline. Authenticate the
                 # timeout from GitHub rather than hiding it behind that report.
                 try:
-                    jobs = json.loads(gh(["api", f"repos/{mechanical_evidence.SUBMISSION_REPO}/actions/runs/"
+                    jobs = json.loads(gh(["api", f"repos/{run_repository}/actions/runs/"
                                          f"{run_data['databaseId']}/attempts/{run_data['attempt']}/jobs?per_page=100"]))
                     metadata = workflow_recovery.metadata_diagnostic(jobs, run_data)
                     resource_failure = resource_failover.timeout_evidence(jobs, run_data, state)
@@ -3248,7 +3378,7 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
         diagnostics = _diagnostics_unavailable(error)
         if trusted_metadata:
             try:
-                jobs = json.loads(gh(["api", f"repos/{mechanical_evidence.SUBMISSION_REPO}/actions/runs/"
+                jobs = json.loads(gh(["api", f"repos/{run_repository}/actions/runs/"
                                      f"{run_data['databaseId']}/attempts/{run_data['attempt']}/jobs?per_page=100"]))
                 diagnostics = [workflow_recovery.metadata_diagnostic(jobs, run_data)]
                 if mode == "full":
@@ -3293,7 +3423,7 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
         "profile_version": profile_version,
         "diagnostics": diagnostics,
     }
-    if repair_draft is not None:
+    if repair_draft is not None and not confidential_mode.is_confidential(state):
         failure["repair_draft"] = repair_draft
     if resource_failure is not None:
         failure["resource_failure"] = resource_failure
@@ -3308,6 +3438,8 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
                 "to request access to larger runners. Automatic resource retries require an "
                 "allowlisted GitHub account; repeatedly submitting the same commit will not grant access."
             )
+    if confidential_mode.is_confidential(state):
+        failure = redacted_confidential_failure(state, failure)
     operator_alerts = operator_notifications.queued_alerts(
         state,
         failure,
@@ -3322,8 +3454,105 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
     )
 
 
+CONFIDENTIAL_ERROR_FIELDS = ("review_error", "registration_error", "renderability_error")
+
+
+_BUCKET: list[private_bucket.Bucket] = []
+
+
+def confidential_bucket() -> private_bucket.Bucket:
+    """The private bucket, configured once per process."""
+    if not _BUCKET:
+        _BUCKET.append(private_bucket.Bucket())
+    return _BUCKET[0]
+
+
+def confidential_withdrawn(state: dict[str, Any]) -> bool:
+    """Whether this is a confidential submission its author has withdrawn.
+
+    A withdrawal writes the tombstone before anything else, and the cleanup
+    job waits for reviewer passes that started earlier, so a pass that sees
+    no tombstone here may still act, and one that sees it must not.
+    """
+    if not confidential_mode.is_confidential(state):
+        return False
+    return confidential_bucket().withdrawn(state["id"])
+
+
+def require_not_withdrawn(state: dict[str, Any]) -> None:
+    if confidential_withdrawn(state):
+        raise ReviewerError(
+            f"confidential submission {state['id']} has been withdrawn; nothing more is written for it"
+        )
+
+
+def store_confidential_text(state: dict[str, Any], text: dict[str, Any]) -> dict[str, str]:
+    """Put one bundle of content-bearing failure text in the private bucket."""
+    require_not_withdrawn(state)
+    return confidential_bucket().store_text(state["id"], text)
+
+
+def redacted_confidential_failure(state: dict[str, Any], failure: dict[str, Any]) -> dict[str, Any]:
+    """A confidential failure as State keeps it: codes and flags, never prose.
+
+    The full diagnostics (summaries, explanations, next actions, locations)
+    go to the private bucket, where the status page reads them; State keeps
+    phase, stage, code, owner and retryable, and the object's key and digest.
+    No repair draft is offered: a repair would be public.
+    """
+    redacted = copy.deepcopy(failure)
+    redacted.pop("repair_draft", None)
+    diagnostics = redacted.get("diagnostics") or []
+    # Without its `field` a diagnostic cannot name what a repair would change,
+    # and State refuses `repairable: true` without one; there is no public
+    # repair for a confidential submission anyway.
+    redacted["diagnostics"] = [
+        {**{key: value for key, value in item.items()
+            if key not in operator_notifications.REDACTED_DIAGNOSTIC_FIELDS},
+         "repairable": False}
+        if isinstance(item, dict) else item
+        for item in diagnostics
+    ]
+    redacted["text"] = store_confidential_text(state, {"failure": failure})
+    return redacted
+
+
+def redacted_confidential_fields(state: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    """Move error strings out of a confidential State write.
+
+    `review_error`, `registration_error` and `renderability_error` are free
+    text built from exceptions, which can quote paths, declarations and
+    renderer output. They go to the private bucket and are written as null,
+    with the object recorded as `confidential.error_text`.
+
+    A `failure` not yet redacted (one without a `text` pointer, such as a
+    renderability failure) is redacted here, so no caller can write its
+    prose to State by forgetting to.
+    """
+    failure = fields.get("failure")
+    if isinstance(failure, dict) and "text" not in failure:
+        fields = {**fields, "failure": redacted_confidential_failure(state, failure)}
+    text = {field: fields[field] for field in CONFIDENTIAL_ERROR_FIELDS if fields.get(field)}
+    failure = fields.get("registration_failure")
+    if isinstance(failure, dict) and failure.get("detail"):
+        text["registration_failure_detail"] = failure["detail"]
+        fields = {**fields, "registration_failure": {k: v for k, v in failure.items() if k != "detail"}}
+    if not text:
+        return fields
+    pointer = store_confidential_text(state, text)
+    block = {**(fields.get("confidential") or state.get("confidential") or {}), "error_text": pointer}
+    return {
+        **fields,
+        **{field: None for field in CONFIDENTIAL_ERROR_FIELDS if field in text},
+        "confidential": block,
+    }
+
+
 def verification_run_provenance(run_data: dict[str, Any]) -> dict[str, Any]:
     """Capture stable run and job metadata while GitHub still retains the run."""
+    origin = confidential_mode.origin_for_url(run_data.get("url"))
+    if origin.repository != run_data.get("repository", mechanical_evidence.SUBMISSION_REPO):
+        raise ReviewerError("verification run names a different repository than its URL")
     run_id = run_data.get("databaseId")
     attempt = run_data.get("attempt")
     if (
@@ -3343,7 +3572,7 @@ def verification_run_provenance(run_data: dict[str, Any]) -> dict[str, Any]:
                     "view",
                     str(run_id),
                     "--repo",
-                    mechanical_evidence.SUBMISSION_REPO,
+                    origin.repository,
                     "--json",
                     "attempt,jobs",
                 ]
@@ -3395,12 +3624,12 @@ def verification_run_provenance(run_data: dict[str, Any]) -> dict[str, Any]:
         raise ReviewerError(
             f"verification run was triggered by {run_data.get('event')!r}, not a dispatch"
         )
-    return {
+    provenance = {
         "schema_version": 1,
-        "repository": mechanical_evidence.SUBMISSION_REPO,
+        "repository": origin.repository,
         "run_id": run_id,
         "run_attempt": attempt,
-        "workflow_path": f".github/workflows/{VERIFY_WORKFLOW}",
+        "workflow_path": f".github/workflows/{origin.verify_workflow}",
         "workflow_commit": head_sha,
         "workflow_url": run_data["url"],
         "event": run_data["event"],
@@ -3410,6 +3639,12 @@ def verification_run_provenance(run_data: dict[str, Any]) -> dict[str, Any]:
         "updated_at": run_data["updatedAt"],
         "jobs": jobs,
     }
+    if origin.confidential:
+        pipeline_commit = run_data.get("pipelineCommit")
+        if not isinstance(pipeline_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", pipeline_commit):
+            raise ReviewerError("confidential verification run has no trusted pipeline commit")
+        provenance["called_workflow_commit"] = pipeline_commit
+    return provenance
 
 
 def _state_read(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -3457,7 +3692,9 @@ def submission_state(submission_id: str) -> dict[str, Any] | None:
     """The private record for a submission, or None if the server never made one."""
     if not SUBMISSION_ID_RE.fullmatch(submission_id):
         raise ReviewerError("submission id is malformed")
-    return state_json(f"submissions/{submission_id}/state.json")
+    record = state_json(f"submissions/{submission_id}/state.json")
+    confidential_mode.withhold_from_logs(record)
+    return record
 
 
 def submission_states(submission_ids: list[str]) -> dict[str, dict[str, Any] | None]:
@@ -3507,7 +3744,30 @@ def submission_states(submission_ids: list[str]) -> dict[str, dict[str, Any] | N
                 value = json.loads(blob["text"])
                 value["_blob_sha"] = blob["oid"]
                 records[submission_id] = value
+    for record in records.values():
+        confidential_mode.withhold_from_logs(record)
     return records
+
+
+def log_record_failure(
+    record: Any, what: str, error: BaseException, message: str, *, file: Any = None
+) -> None:
+    """Report one submission's failed step in the Actions log.
+
+    A public record gets `message`, the text this handler has always
+    printed. An exception's text can quote a confidential submission's paths,
+    declarations or renderer output, and State's Actions logs are kept and
+    shared with public passes, so a confidential record gets only its id, the
+    step and the exception's class. Anything but a plainly public record is
+    treated as confidential.
+    """
+    public = isinstance(record, dict) and record.get("visibility", "public") == "public"
+    if public:
+        print(message, file=file)
+        return
+    submission_id = record.get("id") if isinstance(record, dict) else None
+    print(f"error: {what} of confidential submission {submission_id} failed "
+          f"({type(error).__name__})", file=file)
 
 
 def recovery_state(submission_id: str) -> dict[str, Any] | None:
@@ -3546,6 +3806,8 @@ def put_state(path: str, value: Any, message: str, blob_sha: str | None = None) 
     same pass has to be conditional on what this one left behind rather than on
     what it replaced.
     """
+    if isinstance(value, dict) and value.get("visibility") == "confidential":
+        require_not_withdrawn(value)
     body = json.dumps({k: v for k, v in value.items() if k != "_blob_sha"}, indent=2) + "\n"
     fields = [
         "-f",
@@ -3583,6 +3845,8 @@ def advance_state(
     state: dict[str, Any], status: str, note: str, **fields: Any
 ) -> dict[str, Any]:
     """Record a transition the submitter will see on their status page."""
+    if confidential_mode.is_confidential(state):
+        fields = redacted_confidential_fields(state, fields)
     updated = dict(state)
     updated.update(fields)
     updated["status"] = status
@@ -4297,6 +4561,7 @@ def deliver_review(
                 "before delivering a replacement review"
             )
     existing = state_json(f"submissions/{state['id']}/review.json")
+    require_not_withdrawn(state)
     put_state(
         f"submissions/{state['id']}/review.json",
         review,
@@ -4596,6 +4861,18 @@ def open_submissions() -> list[dict[str, Any]]:
             # the id costs nothing and is corrected by the next rebuild.
             still_open.append(submission_id)
             continue
+        try:
+            withdrawn = confidential_withdrawn(record)
+        except ReviewerError as error:
+            # Fail closed for this submission only: a workflow without the
+            # bucket credential, or a bucket outage, must not stop public work.
+            print(f"::warning::skipping confidential submission {submission_id}: {error}", flush=True)
+            withdrawn = True
+        if withdrawn:
+            # Withdrawn: the cleanup job deletes the record and its queue
+            # entry, and nothing in this pass may act on it meanwhile.
+            still_open.append(submission_id)
+            continue
         records.append(record)
         if not finished_with(record):
             still_open.append(submission_id)
@@ -4632,6 +4909,53 @@ def registry_git_environment(base: dict[str, str] | None = None) -> dict[str, st
         }
     )
     return environment
+
+
+def confidential_source_sha256(state: dict[str, Any], mechanical: dict[str, Any]) -> str:
+    """The tarball digest the Server recorded at intake, which the run must have verified."""
+    expected = (state.get("confidential") or {}).get("source_sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ReviewerError("confidential submission records no source tarball digest")
+    if mechanical.get("source_sha256") != expected:
+        raise ReviewerError("confidential mechanical report verified a different source tarball")
+    return expected
+
+
+def restore_confidential_source(
+    state: dict[str, Any], mechanical: dict[str, Any], destination: Path
+) -> None:
+    """Unpack the Server's tarball of the verified commit; the repository is never read.
+
+    GitHub's tarball holds one top-level directory, which becomes the
+    checkout. Extraction uses the `data` filter, which refuses absolute paths,
+    `..`, links that leave the tree and special files.
+    """
+    expected = confidential_source_sha256(state, mechanical)
+    if destination.exists():
+        shutil.rmtree(destination)
+    archive = destination.with_name("source.tar.gz")
+    confidential_bucket().download(private_bucket.source_key(state["id"]), archive)
+    try:
+        if sha256_file(archive) != expected:
+            raise ReviewerError("confidential source tarball does not match its recorded digest")
+        unpacked = destination.with_name("source-unpacked")
+        if unpacked.exists():
+            shutil.rmtree(unpacked)
+        unpacked.mkdir()
+        try:
+            with tarfile.open(archive, "r:gz") as bundle:
+                members = bundle.getmembers()
+                tops = {member.name.split("/", 1)[0] for member in members}
+                if len(tops) != 1 or not any(member.isdir() and "/" not in member.name.rstrip("/")
+                                             for member in members):
+                    raise ReviewerError("confidential source tarball must hold exactly one top directory")
+                bundle.extractall(unpacked, filter="data")
+        except (tarfile.TarError, OSError) as error:
+            raise ReviewerError(f"confidential source tarball could not be unpacked: {error}") from error
+        (unpacked / tops.pop()).rename(destination)
+        shutil.rmtree(unpacked)
+    finally:
+        archive.unlink(missing_ok=True)
 
 
 def clone_at(
@@ -4931,7 +5255,10 @@ def push_registration_branch(database: Path, branch: str) -> None:
     run([*remote, f"HEAD:refs/heads/{branch}"], cwd=database, env=git_env)
 
 
-def render_failure_report(work: Path, run_id: str, request_id: str) -> dict[str, Any] | None:
+def render_failure_report(
+    work: Path, run_id: str, request_id: str,
+    *, repository: str = mechanical_evidence.SUBMISSION_REPO,
+) -> dict[str, Any] | None:
     """Download the trusted renderer's bounded failure report, if it has one."""
     report = work / "render-failure"
     if report.exists():
@@ -4940,7 +5267,7 @@ def render_failure_report(work: Path, run_id: str, request_id: str) -> dict[str,
     try:
         gh([
             "run", "download", run_id,
-            "--repo", mechanical_evidence.SUBMISSION_REPO,
+            "--repo", repository,
             "--name", f"challenge-render-{request_id}", "--dir", str(report),
         ])
         found = next(report.rglob("report.json"), None)
@@ -5165,6 +5492,28 @@ def registration_schema_path(database: Path, *, schema_version: int) -> Path:
     return path
 
 
+def confidential_workspace_root() -> Path:
+    """Where a confidential review's prompts and model output live during the job.
+
+    Never under the work directory State uploads as the review-packet
+    artifact: confidential review packets are never uploaded as State Actions
+    artifacts (contract v3.1, C4).
+    """
+    return Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "palomar-confidential-reviews"
+
+
+def submission_workspace(root: Path, submission_id: str, state: dict[str, Any] | None = None) -> Path:
+    """The submission's workspace, outside `root` for a confidential one."""
+    if not SUBMISSION_ID_RE.fullmatch(submission_id):
+        raise ReviewerError("submission id is malformed")
+    private = confidential_workspace_root() / submission_id
+    if private.resolve().is_relative_to(root.resolve()):
+        raise ReviewerError("the confidential workspace must be outside the uploaded work directory")
+    if state is not None:
+        return private if confidential_mode.is_confidential(state) else root / submission_id
+    return private if private.is_dir() else root / submission_id
+
+
 def prepare_workspace(
     submission_id: str,
     *,
@@ -5179,7 +5528,8 @@ def prepare_workspace(
             f"submission {submission_id} is {state.get('status')}, so there is nothing to review "
             "or register"
         )
-    work = root / submission_id
+    require_not_withdrawn(state)
+    work = submission_workspace(root, submission_id, state)
     work.mkdir(parents=True, exist_ok=True)
     download_root = work / "mechanical-download"
     mechanical, report_url, run_data = mechanical_report(state, download_root)
@@ -5187,9 +5537,12 @@ def prepare_workspace(
     source_info = mechanical["source"]
     if mechanical["submission"]["submission_id"] != submission_id:
         raise ReviewerError("mechanical report names a different submission")
-    source_commit = clone_at(source_info["repository_url"], source_info["commit"], work / "source")
-    if source_commit != source_info["commit"]:
-        raise ReviewerError("source checkout does not match mechanical report")
+    if confidential_mode.is_confidential(state):
+        restore_confidential_source(state, mechanical, work / "source")
+    else:
+        source_commit = clone_at(source_info["repository_url"], source_info["commit"], work / "source")
+        if source_commit != source_info["commit"]:
+            raise ReviewerError("source checkout does not match mechanical report")
     source = work / "source"
     if correction_review:
         apply_registry_correction_source_evidence(mechanical)
@@ -5859,7 +6212,7 @@ def run_review(args: argparse.Namespace) -> int:
         )["id"]
     root = Path(args.work_dir).expanduser().resolve()
     if args.apply:
-        stored_path = root / args.submission / "review.json"
+        stored_path = submission_workspace(root, args.submission) / "review.json"
         if not stored_path.is_file():
             raise ReviewerError(
                 "no inspected dry-run review exists; run without --apply and inspect review.json first"
@@ -5878,7 +6231,7 @@ def run_review(args: argparse.Namespace) -> int:
         receipt = None
         if not correction_review:
             render_report, _render_bundle = ensure_challenge_renderable(
-                work, mechanical, prior_renderability=state.get("renderability")
+                work, mechanical, prior_renderability=state.get("renderability"), state=state
             )
             receipt = renderability_receipt(render_report, mechanical)
         mechanical_url = (work / "mechanical-report-url").read_text().strip()
@@ -5902,7 +6255,7 @@ def run_review(args: argparse.Namespace) -> int:
             )
         # The review goes to the submitter alone. Nothing about the outcome is
         # public unless they choose to register it.
-        spend_path = root / args.submission / "spend.json"
+        spend_path = submission_workspace(root, args.submission) / "spend.json"
         spend = load_json(spend_path) if spend_path.is_file() else None
         state = deliver_review(
             state,
@@ -5963,7 +6316,9 @@ def run_review(args: argparse.Namespace) -> int:
     # model review; anonymous compiler-generated declarations selected by the
     # Comparator are rejected here with a submitter-facing diagnostic.
     if not state.get("registry_correction"):
-        ensure_challenge_renderable(work, mechanical, prior_renderability=state.get("renderability"))
+        ensure_challenge_renderable(
+            work, mechanical, prior_renderability=state.get("renderability"), state=state
+        )
     libraries = materialize_challenge_libraries(work, mechanical)
     rubric = load_json(work / "policy" / "rubric.json")
     review_schema = load_json(work / "policy" / "schemas" / "review.schema.json")
@@ -5971,6 +6326,12 @@ def run_review(args: argparse.Namespace) -> int:
     passes: list[dict[str, Any]] = []
     spend: list[dict[str, Any]] = []
     synthesis: dict[str, Any] | None = None
+    try:
+        engine_execution.refuse_web_tools(
+            args.engine, confidential=confidential_mode.is_confidential(state)
+        )
+    except engine_execution.EngineError as error:
+        raise ReviewerError(str(error)) from error
     for step in rubric["steps"]:
         if step["id"] == "proof_account" and not has_proof_account(work / "source", mechanical):
             continue
@@ -6087,7 +6448,10 @@ def ensure_review_renderable(
         pending = state.get("renderability_request")
         if pending is None:
             pending = {
-                "schema_version": 1, "request_id": uuid.uuid4().hex,
+                "schema_version": 1,
+                "request_id": new_render_request_id(
+                    record["id"], confidential=confidential_mode.is_confidential(state),
+                ),
                 "created_at": utc_now(), "source": expected_render_source(mechanical),
                 "execution_profile": mechanical.get("execution_profile", "palomar-standard-v1"),
                 "dispatch_attempts": 0,
@@ -6095,6 +6459,7 @@ def ensure_review_renderable(
             save(pending)
     report, _bundle = ensure_challenge_renderable(
         work, mechanical, wait_seconds=wait_seconds, prior_renderability=state.get("renderability"),
+        state=state,
         **({"pending_render": pending, "save_pending_render": save} if pending is not None else {}),
     )
     if wait_seconds == 0:
@@ -7385,6 +7750,13 @@ def register(args: argparse.Namespace) -> int:
     )
     if state.get("id") != args.submission:
         raise ReviewerError("workspace state does not match the requested submission")
+    if confidential_mode.is_confidential(state):
+        # Release (hold, the confidential record block and preservation from
+        # Palomar's snapshot) is not implemented yet. Registering through the
+        # ordinary path would register a record claiming a public run.
+        raise DeterministicRegistrationError(
+            "a confidential submission cannot be registered until confidential release exists"
+        )
     mechanical_evidence.validate_report_schema(mechanical)
     mechanical_url_path = work / "mechanical-report-url"
     mechanical_digest_path = work / "mechanical-report-sha256"
@@ -7524,7 +7896,7 @@ def register(args: argparse.Namespace) -> int:
         render_bundle = None
     else:
         render_report, render_bundle = registration_render_result(
-            args, work, mechanical, prior_renderability
+            args, work, mechanical, prior_renderability, state=state
         )
     database = work / "database"
     resolved = resolve_remote_commit(DATABASE_REPO, "main")
@@ -8262,6 +8634,10 @@ def submissions_needing_work() -> tuple[
         elif status == "review-ready":
             if _delivered_review_needs_rerun(record):
                 to_review.append(record)
+            elif record.get("visibility", "public") != "public":
+                # A confidential submission is never registered: the Server
+                # holds it once its review passes, and refuses `/register`.
+                continue
             elif record.get("registration_consent") is True:
                 if record.get("registration_pr"):
                     to_finalize.append(record)
@@ -8282,7 +8658,8 @@ def ingest_reporting_queue(root: Path) -> int:
             ingest_failure_diagnostics(record, root)
         except Exception as error:
             failures += 1
-            print(
+            log_record_failure(
+                record, "ingesting diagnostics", error,
                 f"error: ingesting diagnostics for {record['id']} failed: {error}",
                 file=sys.stderr,
             )
@@ -8382,7 +8759,8 @@ def notify_operator_alerts(args: argparse.Namespace) -> int:
             print(f"sent Zulip message {message_id}")
         except Exception as error:
             failures += 1
-            print(
+            log_record_failure(
+                record, "notifying maintainers", error,
                 f"error: notifying maintainers for {record['id']} ({key[:16]}) failed: {error}",
                 file=sys.stderr,
             )
@@ -8576,7 +8954,10 @@ def reconcile_operator_alerts(args: argparse.Namespace) -> int:
                     )
             except Exception as error:
                 failures += 1
-                print(f"Alert reconciliation failed for {snapshot['id']}: {error}", file=sys.stderr)
+                log_record_failure(
+                    snapshot, "alert reconciliation", error,
+                    f"Alert reconciliation failed for {snapshot['id']}: {error}", file=sys.stderr,
+                )
     return 1 if failures else 0
 
 
@@ -8691,6 +9072,10 @@ def _record_repair(repair: dict[str, Any], status: str, explanation: str, **fiel
 
 
 def _validate_repair(repair: dict[str, Any], state: dict[str, Any]) -> None:
+    if confidential_mode.is_confidential(state):
+        # A repair creates a public fork in PalomarRepairs and opens a pull
+        # request on the submitted repository, both public.
+        raise ReviewerError("metadata repair is not available for a confidential submission")
     schema_version = repair.get("schema_version")
     if schema_version not in {1, 2, 3, 4} or repair.get("submission_id") != state.get("id"):
         raise ReviewerError("repair request does not match its submission")
@@ -9396,6 +9781,8 @@ def _prepare_repair(repair: dict[str, Any], state: dict[str, Any], root: Path) -
                 patch=patch,
             )
             return "needs-input"
+        if confidential_mode.is_confidential(state):
+            raise ReviewerError("metadata repair is not available for a confidential submission")
         fork = _ensure_repair_fork(source["repository"])
         branch = f"palomar/repair-{state['id']}-{repair['revision']}"
         run(["git", "remote", "add", "repair", f"https://github.com/{fork}.git"], cwd=checkout)
@@ -9528,7 +9915,8 @@ def _eligible_legacy_repair_failure(state: dict[str, Any]) -> bool:
     failure = state.get("failure")
     diagnostics = failure.get("diagnostics") if isinstance(failure, dict) else None
     return (
-        state.get("status") == "changes-required"
+        state.get("visibility") != "confidential"
+        and state.get("status") == "changes-required"
         and not state.get("repair")
         and failure.get("profile_version") == 1
         and isinstance(diagnostics, list)
@@ -9690,7 +10078,10 @@ def auto(args: argparse.Namespace) -> int:
                 advanced += 1
         except Exception as error:
             failures += 1
-            print(f"error: abandoning review of {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "abandoning review", error,
+                f"error: abandoning review of {record['id']} failed: {error}", file=sys.stderr,
+            )
         finally:
             print("::endgroup::", flush=True)
 
@@ -9703,7 +10094,10 @@ def auto(args: argparse.Namespace) -> int:
                 advanced += 1
         except Exception as error:
             failures += 1
-            print(f"error: finalizing {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "finalizing", error,
+                f"error: finalizing {record['id']} failed: {error}", file=sys.stderr,
+            )
 
     # Ready, consented registrations must not wait behind a new render's
     # runner queue. Keep the one-registration bound, then use the remaining
@@ -9738,10 +10132,15 @@ def auto(args: argparse.Namespace) -> int:
             if fresh is not None and fresh.get("registration_pr"):
                 advance_registration(fresh, min(pass_remaining(), REGISTRATION_WAIT_SECONDS))
         except RegistrationDeferred as error:
-            print(f"registration deferred for {record['id']}: {error}")
+            log_record_failure(
+                record, "registration", error, f"registration deferred for {record['id']}: {error}",
+            )
             unattempted.append(record)
         except AlreadyRegisteredError as error:
-            print(f"registration refused for {record['id']}: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "registration", error,
+                f"registration refused for {record['id']}: {error}", file=sys.stderr,
+            )
             fresh = submission_state(record["id"])
             if (
                 fresh is not None
@@ -9759,7 +10158,10 @@ def auto(args: argparse.Namespace) -> int:
                 record_registration_failure(fresh, error, deterministic=True)
                 advanced += 1
         except SubmitterRenderabilityError as error:
-            print(f"renderability check failed for {record['id']}: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "renderability check", error,
+                f"renderability check failed for {record['id']}: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if (
                 fresh is not None
@@ -9771,7 +10173,10 @@ def auto(args: argparse.Namespace) -> int:
                 advanced += 1
         except Exception as error:
             failures += 1
-            print(f"error: registration of {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "registration", error,
+                f"error: registration of {record['id']} failed: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if (
                 fresh is not None
@@ -9847,7 +10252,9 @@ def auto(args: argparse.Namespace) -> int:
                 record_review_duration(time.monotonic() - started)
             advanced += 1
         except RenderPending as error:
-            print(f"rendering deferred for {record['id']}: {error}")
+            log_record_failure(
+                record, "rendering", error, f"rendering deferred for {record['id']}: {error}",
+            )
             fresh = recovery_state(record["id"])
             if fresh is not None and fresh.get("status") in REVIEWABLE_STATUSES:
                 advance_state(
@@ -9856,7 +10263,10 @@ def auto(args: argparse.Namespace) -> int:
                     renderability_error=None,
                 )
         except SubmitterRenderabilityError as error:
-            print(f"renderability check failed for {record['id']}: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "renderability check", error,
+                f"renderability check failed for {record['id']}: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if fresh is not None and fresh.get("status") in REVIEWABLE_STATUSES:
                 record_renderability_failure(fresh, error)
@@ -9875,7 +10285,10 @@ def auto(args: argparse.Namespace) -> int:
                 )
         except Exception as error:  # one bad submission must not stall the queue
             failures += 1
-            print(f"error: review of {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "review", error,
+                f"error: review of {record['id']} failed: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if fresh is None and review_begun:
                 # `begin_review` returned the blob sha written by the transition.
