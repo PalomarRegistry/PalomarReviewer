@@ -312,6 +312,34 @@ class ConfidentialRenderTests(unittest.TestCase):
             confidential.CONFIDENTIAL_ORIGIN.render_titles(mechanical, "f" * 32),
             ("Render challenge [" + "f" * 32 + "]",),
         )
+        request_id = next(arg.removeprefix("request_id=") for arg in dispatch
+                          if arg.startswith("request_id="))
+        self.assertRegex(request_id, r"\A[0-9a-f]{32}\Z")
+        self.assertTrue(request_id.startswith(confidential.render_request_prefix(SUBMISSION)))
+
+
+class RenderRequestIdTests(unittest.TestCase):
+    """State's cleanup job finds a withdrawn submission's render runs by this prefix."""
+
+    def test_the_prefix_is_pinned(self):
+        # sha256("palomar-confidential-render:a1b2c3d4e5f6")[:12]; State's cleanup job
+        # computes the same value, so changing it orphans every saved render run.
+        self.assertEqual(confidential.render_request_prefix("a1b2c3d4e5f6"), "496161e06365")
+
+    def test_a_malformed_id_has_no_prefix(self):
+        for bad in ("", "A1B2C3D4E5F6", "a1b2c3d4e5f", "../a1b2c3d4e", None):
+            with self.subTest(bad=bad), self.assertRaises(ReviewerError):
+                confidential.render_request_prefix(bad)
+
+    def test_a_confidential_request_id_starts_with_the_prefix(self):
+        request_id = cli.new_render_request_id("a1b2c3d4e5f6", confidential=True)
+        self.assertRegex(request_id, r"\A496161e06365[0-9a-f]{20}\Z")
+        self.assertNotEqual(request_id, cli.new_render_request_id("a1b2c3d4e5f6", confidential=True))
+
+    def test_a_public_request_id_is_a_plain_uuid(self):
+        with mock.patch.object(cli.uuid, "uuid4", return_value=mock.Mock(hex="c" * 32)):
+            self.assertEqual(cli.new_render_request_id("a1b2c3d4e5f6", confidential=False), "c" * 32)
+            self.assertEqual(cli.new_render_request_id(None, confidential=False), "c" * 32)
 
 
 class AlertTests(unittest.TestCase):

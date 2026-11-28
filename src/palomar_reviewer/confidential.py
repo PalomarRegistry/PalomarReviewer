@@ -29,6 +29,7 @@ the other origin is refused.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from dataclasses import dataclass
@@ -90,10 +91,23 @@ class RunOrigin:
 PUBLIC_ORIGIN = RunOrigin(SUBMISSION_REPO, "submission.yml", "render-challenge.yml")
 CONFIDENTIAL_ORIGIN = RunOrigin(RUNS_REPO, "verify.yml", "render.yml")
 ORIGINS = (PUBLIC_ORIGIN, CONFIDENTIAL_ORIGIN)
-RUN_URL_RE = re.compile(
-    r"https://github\.com/PalomarRegistry/(?:PalomarSubmission|PalomarConfidentialRuns)"
-    r"/actions/runs/[1-9][0-9]*\Z"
-)
+
+
+SUBMISSION_ID_RE = re.compile(r"[0-9a-z]{12}\Z")
+RENDER_REQUEST_NAMESPACE = "palomar-confidential-render:"
+
+
+def render_request_prefix(submission_id: str) -> str:
+    """The first 12 hex characters of every render request id for this submission.
+
+    A confidential render run is titled `Render challenge [<request id>]` and
+    names nothing else, so State's cleanup job, which has no State history to
+    read once a withdrawal has scrubbed the record, finds a withdrawn
+    submission's render runs by this prefix alone.
+    """
+    if not isinstance(submission_id, str) or not SUBMISSION_ID_RE.fullmatch(submission_id):
+        raise ReviewerError("a confidential render request needs a well-formed submission id")
+    return hashlib.sha256((RENDER_REQUEST_NAMESPACE + submission_id).encode()).hexdigest()[:12]
 
 
 def visibility(state: dict[str, Any]) -> str:

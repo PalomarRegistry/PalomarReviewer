@@ -2218,6 +2218,19 @@ def render_commit_for(run_data: dict[str, Any], origin: confidential_mode.RunOri
     return run_data.get("headSha")
 
 
+def new_render_request_id(submission_id: Any, *, confidential: bool) -> str:
+    """A fresh render request id: 32 lowercase hex characters either way.
+
+    A public request is a plain random UUID, as it always was. A confidential
+    one starts with `confidential.render_request_prefix(submission_id)` and
+    keeps 80 random bits, so State's cleanup job can find its render runs by
+    title after a withdrawal has scrubbed the record.
+    """
+    if not confidential:
+        return uuid.uuid4().hex
+    return confidential_mode.render_request_prefix(submission_id) + uuid.uuid4().hex[:20]
+
+
 def request_render(
     work: Path, mechanical: dict[str, Any], *, wait_seconds: int = RENDER_WAIT_SECONDS,
     pending_render: dict[str, Any] | None = None,
@@ -2237,10 +2250,13 @@ def request_render(
                 "pending rendering request does not match the accepted source and profile"
             )
         request_id = pending_render["request_id"]
-    else:
-        request_id = uuid.uuid4().hex
     challenge = mechanical["challenge"]
     origin = render_origin(mechanical)
+    if pending_render is None:
+        request_id = new_render_request_id(
+            (mechanical.get("submission") or {}).get("submission_id"),
+            confidential=origin.confidential,
+        )
     dispatch = [
         "workflow",
         "run",
@@ -6432,7 +6448,10 @@ def ensure_review_renderable(
         pending = state.get("renderability_request")
         if pending is None:
             pending = {
-                "schema_version": 1, "request_id": uuid.uuid4().hex,
+                "schema_version": 1,
+                "request_id": new_render_request_id(
+                    record["id"], confidential=confidential_mode.is_confidential(state),
+                ),
                 "created_at": utc_now(), "source": expected_render_source(mechanical),
                 "execution_profile": mechanical.get("execution_profile", "palomar-standard-v1"),
                 "dispatch_attempts": 0,
