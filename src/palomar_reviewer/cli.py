@@ -3733,6 +3733,27 @@ def submission_states(submission_ids: list[str]) -> dict[str, dict[str, Any] | N
     return records
 
 
+def log_record_failure(
+    record: Any, what: str, error: BaseException, message: str, *, file: Any = None
+) -> None:
+    """Report one submission's failed step in the Actions log.
+
+    A public record gets `message`, the text this handler has always
+    printed. An exception's text can quote a confidential submission's paths,
+    declarations or renderer output, and State's Actions logs are kept and
+    shared with public passes, so a confidential record gets only its id, the
+    step and the exception's class. Anything but a plainly public record is
+    treated as confidential.
+    """
+    public = isinstance(record, dict) and record.get("visibility", "public") == "public"
+    if public:
+        print(message, file=file)
+        return
+    submission_id = record.get("id") if isinstance(record, dict) else None
+    print(f"error: {what} of confidential submission {submission_id} failed "
+          f"({type(error).__name__})", file=file)
+
+
 def recovery_state(submission_id: str) -> dict[str, Any] | None:
     """Reread a record while settling a failure, or None if it cannot be read.
 
@@ -8614,7 +8635,8 @@ def ingest_reporting_queue(root: Path) -> int:
             ingest_failure_diagnostics(record, root)
         except Exception as error:
             failures += 1
-            print(
+            log_record_failure(
+                record, "ingesting diagnostics", error,
                 f"error: ingesting diagnostics for {record['id']} failed: {error}",
                 file=sys.stderr,
             )
@@ -8714,7 +8736,8 @@ def notify_operator_alerts(args: argparse.Namespace) -> int:
             print(f"sent Zulip message {message_id}")
         except Exception as error:
             failures += 1
-            print(
+            log_record_failure(
+                record, "notifying maintainers", error,
                 f"error: notifying maintainers for {record['id']} ({key[:16]}) failed: {error}",
                 file=sys.stderr,
             )
@@ -8908,7 +8931,10 @@ def reconcile_operator_alerts(args: argparse.Namespace) -> int:
                     )
             except Exception as error:
                 failures += 1
-                print(f"Alert reconciliation failed for {snapshot['id']}: {error}", file=sys.stderr)
+                log_record_failure(
+                    snapshot, "alert reconciliation", error,
+                    f"Alert reconciliation failed for {snapshot['id']}: {error}", file=sys.stderr,
+                )
     return 1 if failures else 0
 
 
@@ -10029,7 +10055,10 @@ def auto(args: argparse.Namespace) -> int:
                 advanced += 1
         except Exception as error:
             failures += 1
-            print(f"error: abandoning review of {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "abandoning review", error,
+                f"error: abandoning review of {record['id']} failed: {error}", file=sys.stderr,
+            )
         finally:
             print("::endgroup::", flush=True)
 
@@ -10042,7 +10071,10 @@ def auto(args: argparse.Namespace) -> int:
                 advanced += 1
         except Exception as error:
             failures += 1
-            print(f"error: finalizing {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "finalizing", error,
+                f"error: finalizing {record['id']} failed: {error}", file=sys.stderr,
+            )
 
     # Ready, consented registrations must not wait behind a new render's
     # runner queue. Keep the one-registration bound, then use the remaining
@@ -10077,10 +10109,15 @@ def auto(args: argparse.Namespace) -> int:
             if fresh is not None and fresh.get("registration_pr"):
                 advance_registration(fresh, min(pass_remaining(), REGISTRATION_WAIT_SECONDS))
         except RegistrationDeferred as error:
-            print(f"registration deferred for {record['id']}: {error}")
+            log_record_failure(
+                record, "registration", error, f"registration deferred for {record['id']}: {error}",
+            )
             unattempted.append(record)
         except AlreadyRegisteredError as error:
-            print(f"registration refused for {record['id']}: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "registration", error,
+                f"registration refused for {record['id']}: {error}", file=sys.stderr,
+            )
             fresh = submission_state(record["id"])
             if (
                 fresh is not None
@@ -10098,7 +10135,10 @@ def auto(args: argparse.Namespace) -> int:
                 record_registration_failure(fresh, error, deterministic=True)
                 advanced += 1
         except SubmitterRenderabilityError as error:
-            print(f"renderability check failed for {record['id']}: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "renderability check", error,
+                f"renderability check failed for {record['id']}: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if (
                 fresh is not None
@@ -10110,7 +10150,10 @@ def auto(args: argparse.Namespace) -> int:
                 advanced += 1
         except Exception as error:
             failures += 1
-            print(f"error: registration of {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "registration", error,
+                f"error: registration of {record['id']} failed: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if (
                 fresh is not None
@@ -10186,7 +10229,9 @@ def auto(args: argparse.Namespace) -> int:
                 record_review_duration(time.monotonic() - started)
             advanced += 1
         except RenderPending as error:
-            print(f"rendering deferred for {record['id']}: {error}")
+            log_record_failure(
+                record, "rendering", error, f"rendering deferred for {record['id']}: {error}",
+            )
             fresh = recovery_state(record["id"])
             if fresh is not None and fresh.get("status") in REVIEWABLE_STATUSES:
                 advance_state(
@@ -10195,7 +10240,10 @@ def auto(args: argparse.Namespace) -> int:
                     renderability_error=None,
                 )
         except SubmitterRenderabilityError as error:
-            print(f"renderability check failed for {record['id']}: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "renderability check", error,
+                f"renderability check failed for {record['id']}: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if fresh is not None and fresh.get("status") in REVIEWABLE_STATUSES:
                 record_renderability_failure(fresh, error)
@@ -10214,7 +10262,10 @@ def auto(args: argparse.Namespace) -> int:
                 )
         except Exception as error:  # one bad submission must not stall the queue
             failures += 1
-            print(f"error: review of {record['id']} failed: {error}", file=sys.stderr)
+            log_record_failure(
+                record, "review", error,
+                f"error: review of {record['id']} failed: {error}", file=sys.stderr,
+            )
             fresh = recovery_state(record["id"])
             if fresh is None and review_begun:
                 # `begin_review` returned the blob sha written by the transition.

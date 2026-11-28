@@ -327,6 +327,56 @@ class LogTests(unittest.TestCase):
         self.assertIn("::add-mask::" + "3" * 40 + "\n", output.getvalue())
 
 
+class FailureLogTests(unittest.TestCase):
+    def logged(self, record, error, message):
+        import contextlib
+        import io
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cli.log_record_failure(record, "review", error, message)
+        return output.getvalue()
+
+    def test_a_confidential_failure_logs_only_the_id_the_step_and_the_class(self):
+        error = ReviewerError(f"could not read {CANARY}")
+        line = self.logged(confidential_record(), error, f"error: review of {SUBMISSION} failed: {error}")
+        self.assertEqual(
+            line, f"error: review of confidential submission {SUBMISSION} failed (ReviewerError)\n"
+        )
+
+    def test_an_unrecognized_visibility_is_logged_as_confidential(self):
+        error = ValueError(CANARY)
+        line = self.logged({**public_record(), "visibility": "secret"}, error, str(error))
+        self.assertNotIn(CANARY, line)
+
+    def test_a_public_failure_logs_exactly_what_it_always_did(self):
+        error = ReviewerError(f"could not read {CANARY}")
+        message = f"error: review of {SUBMISSION} failed: {error}"
+        self.assertEqual(self.logged(public_record(), error, message), message + "\n")
+
+    def test_a_failed_confidential_review_keeps_its_exception_out_of_the_log(self):
+        """The whole `auto` handler, with an exception quoting the source."""
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        record = confidential_record(status="awaiting-review")
+        output = io.StringIO()
+        with mock.patch.object(
+            cli, "submissions_needing_work", return_value=([record], [], [], [], [])
+        ), mock.patch.object(
+            cli, "begin_renderability_check", side_effect=ReviewerError(CANARY)
+        ), mock.patch.object(cli, "recovery_state", return_value=None), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            cli.auto(SimpleNamespace(
+                max_reviews=5, policy_ref="main", work_dir=".palomar-reviews", pass_seconds=7200,
+                self_dispatch=False, dispatch_depth=0,
+            ))
+        self.assertNotIn(CANARY, output.getvalue())
+        self.assertIn(f"review of confidential submission {SUBMISSION} failed (ReviewerError)",
+                      output.getvalue())
+
+
 class WithdrawalTests(BucketCase):
     def test_a_withdrawn_submission_is_left_out_of_the_pass_but_kept_queued(self):
         self.withdraw()
