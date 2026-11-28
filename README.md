@@ -557,6 +557,13 @@ the reviewer credential therefore needs `Actions: read` on `PalomarDatabase`. A
 validation the credential cannot see is never a reason to merge, and the merge
 itself is pinned with `--match-head-commit`.
 
+A confidential submission's runs are in the private
+`PalomarRegistry/PalomarConfidentialRuns`, and the reviewer dispatches its
+`render.yml` and downloads its verification and render artifacts with the same
+reviewer credential (`PALOMAR_GITHUB_TOKEN` in PalomarSubmissionState's
+workflows). That credential therefore also needs `Actions: read and write` on
+`PalomarConfidentialRuns`.
+
 `PalomarArchive` and its `PalomarArchivist` machine account are operator-created
 GitHub resources; the workflow does not sign up an account. Add the account as
 an ordinary organization member and store its credential as
