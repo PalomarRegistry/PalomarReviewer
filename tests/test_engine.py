@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -300,6 +301,8 @@ class EngineExecutionTests(unittest.TestCase):
                     ["codex", "exec"],
                     cwd=source,
                     output_dir=root / "output",
+                    broker_socket_dir=source.parent,
+                    relay_dir=source.parent,
                     secret_args_fd=9,
                 )
 
@@ -322,6 +325,8 @@ class EngineExecutionTests(unittest.TestCase):
                     ["codex", "exec"],
                     cwd=source,
                     output_dir=root / "other-output",
+                    broker_socket_dir=source.parent,
+                    relay_dir=source.parent,
                     secret_args_fd=9,
                 )
     def test_library_sources_are_bound_read_only_beside_the_workspace(self):
@@ -793,3 +798,181 @@ class EngineExecutionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BrokerRelayTests(unittest.TestCase):
+    """The namespace's only exit: half-close, bounds and the wrapper's exit status."""
+
+    def broker(self, reply_bytes):
+        import socket as socket_module
+        import threading as threading_module
+
+        server = socket_module.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = server.accept()
+                except OSError:
+                    return
+                with connection:
+                    received = b""
+                    while chunk := connection.recv(65536):
+                        received += chunk
+                    connection.sendall(b"x" * reply_bytes)
+
+        threading_module.Thread(target=serve, daemon=True).start()
+        return server.getsockname()[1]
+
+    def test_a_half_closed_request_still_gets_its_whole_response(self):
+        import socket as socket_module
+
+        with engine.UnixSocketRelay(self.broker(300_000)) as relay:
+            client = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+            client.settimeout(10)
+            client.connect(str(relay.socket_dir / engine.BROKER_SOCKET_NAME))
+            client.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            client.shutdown(socket_module.SHUT_WR)
+            received = b""
+            while chunk := client.recv(65536):
+                received += chunk
+            client.close()
+        self.assertEqual(len(received), 300_000)
+
+    def test_connections_beyond_the_cap_are_refused_and_teardown_closes_the_rest(self):
+        import socket as socket_module
+
+        with mock.patch.object(engine, "RELAY_MAX_CONNECTIONS", 2):
+            relay = engine.UnixSocketRelay(self.broker(1))
+        with relay:
+            path = str(relay.socket_dir / engine.BROKER_SOCKET_NAME)
+            held = []
+            for _ in range(2):
+                stalled = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+                stalled.connect(path)
+                held.append(stalled)
+            extra = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+            extra.settimeout(10)
+            extra.connect(path)
+            self.assertEqual(extra.recv(1), b"")
+        for stalled in held:
+            stalled.settimeout(10)
+            self.assertEqual(stalled.recv(1), b"")
+            stalled.close()
+        self.assertFalse(relay.directory.exists())
+
+    def test_a_failed_accept_does_not_stop_the_relay(self):
+        import errno
+        import socket as socket_module
+
+        class FlakyListener:
+            """The real listener, whose first accept fails as if out of descriptors."""
+
+            def __init__(self, real):
+                self.real, self.failures = real, 0
+
+            def accept(self):
+                if self.failures == 0:
+                    self.failures += 1
+                    raise OSError(errno.EMFILE, "Too many open files")
+                return self.real.accept()
+
+            def __getattr__(self, name):
+                return getattr(self.real, name)
+
+        relay = engine.UnixSocketRelay(self.broker(5))
+        relay._listener = FlakyListener(relay._listener)
+        with relay:
+            client = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+            client.settimeout(10)
+            client.connect(str(relay.socket_dir / engine.BROKER_SOCKET_NAME))
+            client.shutdown(socket_module.SHUT_WR)
+            received = b""
+            while chunk := client.recv(65536):
+                received += chunk
+            client.close()
+        self.assertEqual((relay._listener.failures, received), (1, b"xxxxx"))
+
+    def test_the_namespace_relay_survives_a_failed_accept(self):
+        """The in-namespace wrapper: its first TCP accept fails, the request still gets through."""
+        import socket as socket_module
+        import threading as threading_module
+
+        with tempfile.TemporaryDirectory() as directory:
+            upstream_path = str(Path(directory) / "broker.sock")
+            upstream = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+            upstream.bind(upstream_path)
+            upstream.listen(4)
+            self.addCleanup(upstream.close)
+
+            def serve():
+                while True:
+                    try:
+                        connection, _ = upstream.accept()
+                    except OSError:
+                        return
+                    with connection:
+                        while connection.recv(65536):
+                            pass
+                        connection.sendall(b"ok")
+
+            threading_module.Thread(target=serve, daemon=True).start()
+            with socket_module.create_server(("127.0.0.1", 0)) as probe:
+                port = probe.getsockname()[1]
+            script = Path(directory) / "relay.py"
+            script.write_text(engine.RELAY_SOURCE, encoding="utf-8")
+            driver = Path(directory) / "driver.py"
+            driver.write_text(
+                "import errno, runpy, socket, sys\n"
+                "real, failed = socket.socket.accept, []\n"
+                "def accept(self):\n"
+                "    if self.family == socket.AF_INET and not failed:\n"
+                "        failed.append(1)\n"
+                "        raise OSError(errno.EMFILE, 'Too many open files')\n"
+                "    return real(self)\n"
+                "socket.socket.accept = accept\n"
+                "sys.argv = sys.argv[1:]\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n",
+                encoding="utf-8",
+            )
+            child = (
+                "import socket, sys, time\n"
+                f"for _ in range(100):\n"
+                f"    try:\n"
+                f"        c = socket.create_connection(('127.0.0.1', {port}), timeout=10)\n"
+                f"        break\n"
+                f"    except OSError:\n"
+                f"        time.sleep(0.05)\n"
+                "c.shutdown(socket.SHUT_WR)\n"
+                "data = b''\n"
+                "while chunk := c.recv(65536):\n"
+                "    data += chunk\n"
+                "print(data.decode())\n"
+            )
+            done = subprocess.run(
+                [sys.executable, "-I", "-S", str(driver), str(script), "127.0.0.1", str(port),
+                 upstream_path, "--", sys.executable, "-I", "-c", child],
+                capture_output=True, text=True, timeout=60,
+            )
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr)
+
+    def run_wrapper(self, child, *, input_text=""):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "relay.py"
+            script.write_text(engine.RELAY_SOURCE, encoding="utf-8")
+            return subprocess.run(
+                [sys.executable, "-I", "-S", str(script), "127.0.0.1", "0",
+                 str(Path(directory) / "absent.sock"), "--", sys.executable, "-I", "-c", child],
+                input=input_text, capture_output=True, text=True, timeout=60,
+            )
+
+    def test_the_wrapper_passes_stdin_and_exit_status_through(self):
+        done = self.run_wrapper(
+            "import sys; print(sys.stdin.read().upper()); sys.exit(3)", input_text="prompt"
+        )
+        self.assertEqual((done.returncode, done.stdout.strip()), (3, "PROMPT"))
+
+    def test_the_wrapper_dies_of_the_signal_its_child_died_of(self):
+        done = self.run_wrapper("import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
+        self.assertEqual(done.returncode, -15)
