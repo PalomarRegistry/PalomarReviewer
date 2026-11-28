@@ -369,6 +369,32 @@ class AlertTests(unittest.TestCase):
         self.assertNotIn("3" * 40, message)
         self.assertNotIn(RUNS_URL, message)
 
+    def test_a_public_alert_is_held_to_the_full_diagnostic_shape(self):
+        """Visibility, never a diagnostic's shape, decides whether it may omit prose."""
+        failure = self.failure()
+        failure["run"]["url"] = PUBLIC_URL
+        for field in ("summary", "explanation", "next_action"):
+            failure["diagnostics"][0].pop(field)
+        public = {key: value for key, value in confidential_state().items()
+                  if key not in {"visibility", "confidential"}}
+        outbox = operator_alerts.queued_alerts(public, failure, queued_at="2026-11-20T10:00:00Z")
+        with self.assertRaisesRegex(ReviewerError, "summary is malformed"):
+            operator_alerts.validated_alert_items({**public, "failure": failure, "operator_alerts": outbox})
+        confidential_record = {**confidential_state(), "failure": {**failure, "run": self.failure()["run"]}}
+        outbox = operator_alerts.queued_alerts(
+            confidential_record, confidential_record["failure"], queued_at="2026-11-20T10:00:00Z"
+        )
+        operator_alerts.validated_alert_items({**confidential_record, "operator_alerts": outbox})
+
+    def test_run_urls_are_bound_to_the_records_origin(self):
+        public = {key: value for key, value in confidential_state().items()
+                  if key not in {"visibility", "confidential"}}
+        self.assertTrue(operator_alerts.run_url_re(public).fullmatch(PUBLIC_URL))
+        self.assertFalse(operator_alerts.run_url_re(public).fullmatch(RUNS_URL))
+        self.assertTrue(operator_alerts.run_url_re(confidential_state()).fullmatch(RUNS_URL))
+        self.assertFalse(operator_alerts.run_url_re(confidential_state()).fullmatch(PUBLIC_URL))
+        self.assertFalse(operator_alerts.RUN_URL_RE.fullmatch(RUNS_URL))
+
     def test_a_confidential_alert_must_name_a_private_run(self):
         failure = {**self.failure(), "run": {"id": 202, "url": PUBLIC_URL}}
         with self.assertRaisesRegex(ReviewerError, "private run"):

@@ -25,8 +25,18 @@ REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 DIAGNOSTIC_CODE_RE = re.compile(r"[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+\Z")
-# Both run origins: a confidential submission's runs are in the private caller.
-RUN_URL_RE = confidential.RUN_URL_RE
+RUN_URL_RE = re.compile(
+    r"https://github\.com/PalomarRegistry/PalomarSubmission/actions/runs/[1-9][0-9]*\Z"
+)
+# A confidential submission's runs are in the private caller, and only its runs.
+CONFIDENTIAL_RUN_URL_RE = re.compile(
+    r"https://github\.com/PalomarRegistry/PalomarConfidentialRuns/actions/runs/[1-9][0-9]*\Z"
+)
+
+
+def run_url_re(state: dict[str, Any]) -> re.Pattern[str]:
+    """The run URLs this submission's alerts may name: its own origin's."""
+    return CONFIDENTIAL_RUN_URL_RE if confidential.is_confidential(state) else RUN_URL_RE
 REDACTED_DIAGNOSTIC_FIELDS = ("summary", "explanation", "next_action", "location", "field")
 DISPOSITION_LABELS = {
     "recovered": "Recovered: the same commit and configuration verified successfully.",
@@ -85,11 +95,20 @@ def queued_alerts(
     return {"schema_version": 2, "items": items} if items else None
 
 
-def validated_alert_items(state: dict[str, Any]) -> list[dict[str, Any]]:
-    """Validate the private outbox before it can cause a public side effect."""
+def validated_alert_items(
+    state: dict[str, Any], *, redacted: bool | None = None
+) -> list[dict[str, Any]]:
+    """Validate the private outbox before it can cause a public side effect.
+
+    `redacted` is whether the diagnostics are a confidential record's, which
+    keep no prose; by default the record's own visibility decides it. A v2
+    item's origin carries no visibility, so its outer record passes it in.
+    """
     marker = state.get("operator_alerts")
     if marker is None:
         return []
+    if redacted is None:
+        redacted = confidential.is_confidential(state)
     if not isinstance(marker, dict) or set(marker) != {"schema_version", "items"}:
         raise ReviewerError("operator alert outbox has an unsupported shape")
     if type(marker.get("schema_version")) is int and marker["schema_version"] == 2:
@@ -139,9 +158,9 @@ def validated_alert_items(state: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(code, str) or not DIAGNOSTIC_CODE_RE.fullmatch(code):
             raise ReviewerError("operator alert diagnostic code is malformed")
         # A confidential submission's diagnostics keep no prose in State (it is
-        # in the private bucket), so a diagnostic with none of the three prose
-        # fields is the redacted shape; it can only be rendered confidentially.
-        redacted = not any(name in diagnostic for name in REDACTED_DIAGNOSTIC_FIELDS)
+        # in the private bucket). The record's visibility says which shape to
+        # expect, never the diagnostic itself, so a public one is held to the
+        # full shape.
         for field, maximum in (
             ("stage", 500),
             *(() if redacted else (("summary", 500), ("explanation", 2_000), ("next_action", 2_000))),
@@ -286,7 +305,9 @@ def confidential_alert_message(
     diagnostic = failure["diagnostics"][diagnostic_index]
     run = failure.get("run")
     run_id = run.get("id") if isinstance(run, dict) else None
-    if type(run_id) is not int or run_id < 1 or not RUN_URL_RE.fullmatch(str(run.get("url", ""))):
+    url = str(run.get("url", "")) if isinstance(run, dict) else ""
+    if (type(run_id) is not int or run_id < 1
+            or not (RUN_URL_RE.fullmatch(url) or CONFIDENTIAL_RUN_URL_RE.fullmatch(url))):
         raise ReviewerError("operator alert workflow run is malformed")
     if run["url"] != confidential.CONFIDENTIAL_ORIGIN.run_url(run_id):
         raise ReviewerError("a confidential alert must name a private run")
@@ -398,7 +419,10 @@ def validated_v2_items(state: dict, marker: dict) -> list[dict]:
                 or origin["test_submission"] != (state.get("test_submission") is True)):
             raise ReviewerError("operator alert origin test flag is malformed")
         legacy = {key: value for key, value in item.items() if key not in V2_FIELDS}
-        validated_alert_items({**origin, "operator_alerts": {"schema_version": 1, "items": [legacy]}})
+        validated_alert_items(
+            {**origin, "operator_alerts": {"schema_version": 1, "items": [legacy]}},
+            redacted=confidential.is_confidential(state),
+        )
         if item["key"] in keys:
             raise ReviewerError("duplicate operator alert key")
         keys.add(item["key"])
@@ -425,7 +449,7 @@ def validated_v2_items(state: dict, marker: dict) -> list[dict]:
                     if (
                         not isinstance(evidence, dict)
                         or set(evidence) != {"run_url", "report_sha256", "basis"}
-                        or not RUN_URL_RE.fullmatch(str(evidence.get("run_url", "")))
+                        or not run_url_re(state).fullmatch(str(evidence.get("run_url", "")))
                         or evidence.get("run_url") != (origin["failure"].get("run") or {}).get("url")
                         or not SHA256_RE.fullmatch(str(evidence.get("report_sha256", "")))
                         or evidence.get("basis") not in {"mechanical-report", "maintainer-analysis"}
@@ -436,7 +460,7 @@ def validated_v2_items(state: dict, marker: dict) -> list[dict]:
                     or set(evidence) != {"submission_id", "commit", "run_url"}
                     or not SUBMISSION_ID_RE.fullmatch(str(evidence.get("submission_id", "")))
                     or not COMMIT_RE.fullmatch(str(evidence.get("commit", "")))
-                    or not RUN_URL_RE.fullmatch(str(evidence.get("run_url", "")))
+                    or not run_url_re(state).fullmatch(str(evidence.get("run_url", "")))
                 ):
                     raise ReviewerError("invalid operator alert disposition evidence")
                 elif (disposition["kind"] == "recovered") != (evidence["commit"] == origin["commit"]):

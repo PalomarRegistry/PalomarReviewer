@@ -146,10 +146,11 @@ class ContentFreeStateTests(BucketCase):
         self.assertNotIn(CANARY, message)
 
     def test_a_redacted_diagnostic_is_never_given_the_public_alert(self):
+        """A public record is held to the full diagnostic shape, as on main."""
         failure = cli.redacted_confidential_failure(confidential_record(), self.failure())
         public = public_record()
         outbox = cli.operator_notifications.queued_alerts(public, failure, queued_at="2026-11-20T10:00:00Z")
-        with self.assertRaisesRegex(ReviewerError, "only the confidential alert form"):
+        with self.assertRaisesRegex(ReviewerError, "diagnostic summary is malformed"):
             cli.operator_notifications.alert_message(
                 {**public, "failure": failure, "operator_alerts": outbox}, outbox["items"][0]
             )
