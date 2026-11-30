@@ -4956,6 +4956,34 @@ def restore_confidential_source(
         shutil.rmtree(unpacked)
     finally:
         archive.unlink(missing_ok=True)
+    commit_unpacked_tree(destination)
+
+
+def commit_unpacked_tree(destination: Path) -> None:
+    """Make an unpacked tree one Git commit, as a clone would be.
+
+    Codex refuses to run outside a Git repository, and the review reads the
+    checkout as it reads a clone. The commit has a fixed identity and date,
+    and runs with no hooks and no user or system configuration.
+    """
+    git_env = os.environ.copy()
+    git_env.update(
+        {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Palomar",
+            "GIT_AUTHOR_EMAIL": "confidential@palomar-registry.org",
+            "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+            "GIT_COMMITTER_NAME": "Palomar",
+            "GIT_COMMITTER_EMAIL": "confidential@palomar-registry.org",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+        }
+    )
+    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(destination)]
+    run([*git, "init", "--quiet"], env=git_env)
+    run([*git, "add", "--all", "--force"], env=git_env)
+    run([*git, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", "Confidential source"], env=git_env)
 
 
 def clone_at(

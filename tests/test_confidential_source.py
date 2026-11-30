@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -68,6 +69,13 @@ class RestoreTests(SourceCase):
         self.assertEqual((destination / "Challenge.lean").read_bytes(), b"theorem x : True := trivial\n")
         self.assertEqual((destination / "sub/dir/README.md").read_bytes(), b"readme")
         self.assertEqual(sorted(path.name for path in self.directory.iterdir()), ["source"])
+        # One commit holding exactly the unpacked files, so Codex sees a repository.
+        tracked = subprocess.run(["git", "-C", str(destination), "ls-files"], check=True,
+                                 capture_output=True, text=True).stdout.split()
+        self.assertEqual(sorted(tracked), ["Challenge.lean", "sub/dir/README.md"])
+        status = subprocess.run(["git", "-C", str(destination), "status", "--porcelain"], check=True,
+                                capture_output=True, text=True).stdout
+        self.assertEqual(status, "")
 
     def test_a_tarball_that_does_not_match_its_digest_is_refused(self):
         state, mechanical = self.upload(tarball({"a": b"1"}))
