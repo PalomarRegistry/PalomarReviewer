@@ -124,6 +124,28 @@ class Bucket:
     def download(self, key: str, destination: Path) -> None:
         self._aws("s3api", "get-object", "--bucket", self.bucket, "--key", key, str(destination))
 
+    def delete(self, key: str) -> None:
+        self._aws("s3api", "delete-object", "--bucket", self.bucket, "--key", key)
+
+    def read_text(self, pointer: Any) -> dict[str, Any] | None:
+        """The bundle a `{key, sha256}` pointer names, or None if it cannot be trusted."""
+        if not isinstance(pointer, dict) or not isinstance(pointer.get("key"), str):
+            return None
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "text.json"
+            try:
+                self.download(pointer["key"], destination)
+            except ReviewerError:
+                return None
+            data = destination.read_bytes()
+        if hashlib.sha256(data).hexdigest() != pointer.get("sha256"):
+            return None
+        try:
+            document = json.loads(data)
+        except ValueError:
+            return None
+        return document if isinstance(document, dict) else None
+
     def presign(self, key: str, seconds: int) -> str:
         url = self._aws(
             "s3", "presign", f"s3://{self.bucket}/{key}", "--expires-in", str(seconds)

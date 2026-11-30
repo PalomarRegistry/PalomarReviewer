@@ -47,7 +47,14 @@ class FakeR2:
             self.objects[option("--key")] = Path(option("--body")).read_bytes()
             return subprocess.CompletedProcess(command, 0, "{}", "")
         if args[:2] == ["s3api", "get-object"]:
+            if option("--key") not in self.objects:
+                return subprocess.CompletedProcess(
+                    command, 254, "", "An error occurred (NoSuchKey) when calling the GetObject operation"
+                )
             Path(args[-1]).write_bytes(self.objects[option("--key")])
+            return subprocess.CompletedProcess(command, 0, "{}", "")
+        if args[:2] == ["s3api", "delete-object"]:
+            self.objects.pop(option("--key"), None)
             return subprocess.CompletedProcess(command, 0, "{}", "")
         if args[:2] == ["s3", "presign"]:
             key = args[2].removeprefix("s3://palomar-confidential/")
@@ -273,6 +280,61 @@ class ContentFreeStateTests(BucketCase):
         with mock.patch.object(cli, "put_state", side_effect=record):
             cli.advance_state(public_record(), "awaiting-review", "note", review_error="plain text")
         self.assertEqual(writes[-1]["review_error"], "plain text")
+        self.assertEqual(self.r2.calls, [])
+
+
+class StaleTextTests(BucketCase):
+    """A later success clears the confidential error text it replaces."""
+
+    def advance(self, record, status, **fields):
+        writes = []
+        put = lambda _path, value, *_args, **_kwargs: writes.append(value) or "b2"  # noqa: E731
+        with mock.patch.object(cli, "put_state", side_effect=put):
+            return cli.advance_state(record, status, "note", **fields), writes
+
+    def text_objects(self):
+        return {key for key in self.r2.objects if key.startswith(f"conf/{SUBMISSION}/text/")}
+
+    def test_a_review_that_succeeds_after_a_failure_clears_its_error_text(self):
+        failed, _ = self.advance(confidential_record(), "awaiting-review", review_error=CANARY)
+        pointer = failed["confidential"]["error_text"]
+        self.assertEqual(self.text_objects(), {pointer["key"]})
+        ready, writes = self.advance(failed, "review-ready", review_error=None, review_retry_after=None)
+        self.assertNotIn("error_text", writes[-1]["confidential"])
+        self.assertEqual(writes[-1]["confidential"]["source_sha256"], "e" * 64)
+        self.assertIsNone(ready["review_error"])
+        self.assertEqual(self.text_objects(), set())
+
+    def test_clearing_one_error_keeps_the_others(self):
+        failed, _ = self.advance(confidential_record(), "awaiting-review",
+                                 review_error="review " + CANARY, renderability_error="render " + CANARY)
+        first = failed["confidential"]["error_text"]
+        ready, _ = self.advance(failed, "awaiting-review", review_error=None)
+        second = ready["confidential"]["error_text"]
+        self.assertNotEqual(second["key"], first["key"])
+        self.assertEqual(self.text_objects(), {second["key"]})
+        stored = json.loads(self.r2.objects[second["key"]])
+        self.assertEqual(stored, {"renderability_error": "render " + CANARY})
+        self.assertEqual(second["sha256"], hashlib.sha256(self.r2.objects[second["key"]]).hexdigest())
+
+    def test_a_cleared_failure_deletes_its_text(self):
+        failure = cli.redacted_confidential_failure(
+            confidential_record(), ContentFreeStateTests.failure(None)
+        )
+        record = confidential_record(failure=failure)
+        self.assertEqual(self.text_objects(), {failure["text"]["key"]})
+        self.advance(record, "awaiting-review", failure=None)
+        self.assertEqual(self.text_objects(), set())
+
+    def test_a_write_that_loses_its_race_deletes_nothing(self):
+        failed, _ = self.advance(confidential_record(), "awaiting-review", review_error=CANARY)
+        with mock.patch.object(cli, "put_state", side_effect=ReviewerError("State changed")):
+            with self.assertRaises(ReviewerError):
+                cli.advance_state(failed, "review-ready", "note", review_error=None)
+        self.assertEqual(self.text_objects(), {failed["confidential"]["error_text"]["key"]})
+
+    def test_a_public_record_never_touches_the_bucket(self):
+        self.advance(public_record(), "review-ready", review_error=None)
         self.assertEqual(self.r2.calls, [])
 
 
