@@ -3528,24 +3528,68 @@ def redacted_confidential_fields(state: dict[str, Any], fields: dict[str, Any]) 
     A `failure` not yet redacted (one without a `text` pointer, such as a
     renderability failure) is redacted here, so no caller can write its
     prose to State by forgetting to.
+
+    The bucket object holds every current error string, so a write that
+    clears one (a later review succeeding writes `review_error: None`)
+    drops it from the bundle too, and a bundle left empty drops
+    `confidential.error_text` altogether. `advance_state` then deletes any
+    object State no longer names.
     """
     failure = fields.get("failure")
     if isinstance(failure, dict) and "text" not in failure:
         fields = {**fields, "failure": redacted_confidential_failure(state, failure)}
-    text = {field: fields[field] for field in CONFIDENTIAL_ERROR_FIELDS if fields.get(field)}
-    failure = fields.get("registration_failure")
-    if isinstance(failure, dict) and failure.get("detail"):
-        text["registration_failure_detail"] = failure["detail"]
-        fields = {**fields, "registration_failure": {k: v for k, v in failure.items() if k != "detail"}}
-    if not text:
+    present = [field for field in CONFIDENTIAL_ERROR_FIELDS if field in fields]
+    text = {field: fields[field] for field in present if fields[field]}
+    cleared = {field for field in present if not fields[field]}
+    if "registration_failure" in fields:
+        failure = fields["registration_failure"]
+        if isinstance(failure, dict) and failure.get("detail"):
+            text["registration_failure_detail"] = failure["detail"]
+            fields = {**fields, "registration_failure": {k: v for k, v in failure.items() if k != "detail"}}
+        else:
+            cleared.add("registration_failure_detail")
+    block = dict(fields.get("confidential") or state.get("confidential") or {})
+    previous = block.get("error_text")
+    if not text and not (cleared and previous):
         return fields
-    pointer = store_confidential_text(state, text)
-    block = {**(fields.get("confidential") or state.get("confidential") or {}), "error_text": pointer}
+    old = confidential_bucket().read_text(previous) if previous else None
+    bundle = {key: value for key, value in (old or {}).items() if key not in cleared}
+    bundle.update(text)
+    if not bundle:
+        block.pop("error_text", None)
+    elif bundle != old:
+        block["error_text"] = store_confidential_text(state, bundle)
     return {
         **fields,
-        **{field: None for field in CONFIDENTIAL_ERROR_FIELDS if field in text},
+        **{field: None for field in present},
         "confidential": block,
     }
+
+
+def confidential_text_keys(state: dict[str, Any]) -> set[str]:
+    """The bucket objects a confidential State record names."""
+    pointers = [(state.get("confidential") or {}).get("error_text"), (state.get("failure") or {}).get("text")]
+    return {
+        pointer["key"] for pointer in pointers
+        if isinstance(pointer, dict) and isinstance(pointer.get("key"), str)
+    }
+
+
+def delete_stale_confidential_text(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """Delete the text objects `before` named and `after` no longer does.
+
+    Called only once the State write has landed, so a write that loses a
+    race never leaves State naming a deleted object. A failed deletion is
+    harmless (withdrawal deletes the whole prefix) and logs no key.
+    """
+    for key in sorted(confidential_text_keys(before) - confidential_text_keys(after)):
+        if not key.startswith(f"conf/{before['id']}/text/"):
+            continue
+        try:
+            confidential_bucket().delete(key)
+        except ReviewerError as error:
+            print(f"warning: a stale confidential text object of {before['id']} was not deleted "
+                  f"({type(error).__name__})", file=sys.stderr)
 
 
 def verification_run_provenance(run_data: dict[str, Any]) -> dict[str, Any]:
@@ -3862,6 +3906,8 @@ def advance_state(
     )
     if isinstance(written_sha, str) and written_sha:
         updated["_blob_sha"] = written_sha
+    if confidential_mode.is_confidential(state):
+        delete_stale_confidential_text(state, updated)
     return updated
 
 
