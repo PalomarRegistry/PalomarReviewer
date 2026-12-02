@@ -327,6 +327,12 @@ def codex_arguments(
         'web_search="disabled"',
         "-c",
         "features.multi_agent=false",
+        # Pinned Codex has no catalog entry for `gpt-6-sol`, so it runs it on
+        # fallback metadata, which asks the provider for a reasoning summary on
+        # every request. No review reads one, and the model's own catalog entry
+        # in later Codex releases defaults to none, so ask for none.
+        "-c",
+        'model_reasoning_summary="none"',
     ]
     if reasoning_effort:
         argv.extend(["-c", f"model_reasoning_effort={reasoning_effort}"])

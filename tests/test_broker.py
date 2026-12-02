@@ -35,6 +35,8 @@ from palomar_reviewer import broker, engine
 UPSTREAM_CANARY = "sk-palomar-canary-upstream-key-0123456789"
 CAPABILITY = "capability-for-exactly-one-pass"
 MODEL = "gpt-5.6-sol"
+# Production runs a model pinned Codex has no catalog entry for.
+PRODUCTION_MODEL = "gpt-6-sol"
 USAGE = {
     "input_tokens": 1000,
     "input_tokens_details": {"cached_tokens": 400},
@@ -1238,6 +1240,70 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
             self.assertEqual(json.loads(seen["body"])["model"], MODEL)
         self.assertIn("turn.completed", events)
         self.assertNotIn(UPSTREAM_CANARY, events)
+
+    def test_the_production_model_is_asked_for_no_reasoning_summary(self):
+        """Pinned Codex has no catalog entry for the production model.
+
+        It runs `gpt-6-sol` on fallback metadata, whose reasoning-summary
+        default is "auto". A review reads no summary, so every request the
+        provider sees asks for the configured effort and nothing else.
+        """
+        self.require("sandbox", "codex")
+        state = {"turns": 0}
+
+        def respond(handler):
+            state["turns"] += 1
+            send_stream(
+                handler,
+                sse(
+                    [
+                        {"type": "response.created", "response": {"id": "resp"}},
+                        {
+                            "type": "response.output_item.done",
+                            "item": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "output_text", "text": json.dumps(self.RESULT)}
+                                ],
+                            },
+                        },
+                        {"type": "response.completed", "response": {"id": "resp", "usage": USAGE}},
+                    ]
+                ),
+            )
+
+        with FakeUpstream(respond) as upstream, tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("a submitted repository\n", encoding="utf-8")
+            subprocess.run(["git", "init", "--quiet"], cwd=source, check=True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    broker.UPSTREAM_KEY_ENV: UPSTREAM_CANARY,
+                    broker.UPSTREAM_ORIGIN_ENV: upstream.origin,
+                },
+            ):
+                result, usage = engine.execute(
+                    "Return the review result as JSON.",
+                    engine="codex",
+                    command=None,
+                    model=PRODUCTION_MODEL,
+                    cwd=source,
+                    schema=self.SCHEMA,
+                    raw_path=root / "raw" / "metadata.txt",
+                    reasoning_effort="medium",
+                )
+
+        self.assertEqual(result, self.RESULT)
+        self.assertEqual(usage["broker"]["refusals"], {})
+        self.assertGreaterEqual(len(upstream.requests), 1)
+        for seen in upstream.requests:
+            body = json.loads(seen["body"])
+            self.assertEqual(body["model"], PRODUCTION_MODEL)
+            self.assertEqual(body["reasoning"], {"effort": "medium"})
 
 
 if __name__ == "__main__":
