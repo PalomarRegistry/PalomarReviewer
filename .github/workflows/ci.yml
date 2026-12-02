@@ -87,7 +87,7 @@ jobs:
           npm ci --prefix "$codex_runtime" --ignore-scripts --no-audit --no-fund \
             --cache "$RUNNER_TEMP/palomar-codex-npm-cache"
           [ "$("$codex_runtime/node_modules/.bin/codex" --version)" = \
-            "codex-cli 0.147.0" ]
+            "codex-cli 0.173.0" ]
           printf '%s\n' "$codex_runtime/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Install
         working-directory: reviewer

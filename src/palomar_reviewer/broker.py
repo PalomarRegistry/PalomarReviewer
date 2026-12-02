@@ -26,8 +26,11 @@ The contract, exactly:
   configured model, the configured reasoning effort exactly, `stream` true,
   `store` false, and no background, continued, priority or provider-hosted-tool
   request, because those are the ones whose cost or reach nothing here could
-  bound. `store` is required to be there and to be `false`, not merely not
-  `true`: omitting it asks the provider for its default, and that default is to
+  bound. Tool definitions are looked for wherever they can be in the body, not
+  only in `tools`: pinned Codex sends `gpt-6-sol` requests in the Responses
+  Lite shape, which carries its tools in an `additional_tools` input item.
+  `store` is required to be there and to be `false`, not merely not `true`:
+  omitting it asks the provider for its default, and that default is to
   keep the response for at least thirty days. No object at any depth may name
   a field twice, because a duplicate name is where two parsers can read two
   different requests out of the same body.
@@ -196,7 +199,7 @@ TERMINAL_STREAM_EVENTS = frozenset(
     {"response.completed", "response.incomplete", "response.failed"}
 )
 
-# Exactly what pinned Codex 0.147 sends. Everything else, including anything a
+# Exactly what pinned Codex 0.173 sends. Everything else, including anything a
 # process inside the namespace invents, is dropped before the provider sees it.
 FORWARDED_REQUEST_HEADERS = (
     "accept",
@@ -219,8 +222,11 @@ FORWARDED_REQUEST_HEADERS = (
 MAX_FORWARDED_HEADER_BYTES = 16 * 1024
 # Tools the client runs itself. A hosted tool would have the provider act on
 # the internet for whoever asked, which is not something this reviewer's policy
-# says its passes can do.
-CLIENT_RUN_TOOL_TYPES = frozenset({"function", "custom"})
+# says its passes can do. A namespace only groups tools, and the tools inside it
+# are held to the same rule.
+CLIENT_RUN_TOOL_TYPES = frozenset({"function", "custom", "namespace"})
+# How a request may steer tool choice: by mode, never by naming a tool type.
+TOOL_CHOICE_MODES = frozenset({"auto", "none", "required"})
 # Request fields pinned Codex never sends, and that would take the request
 # outside what this broker can bound. `background` would have the provider keep
 # working after the connection closes, where no ceiling here can see it;
@@ -294,6 +300,45 @@ def one_value_per_name(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise DuplicateFieldError
         seen[name] = value
     return seen
+
+
+def client_run_tool_list(tools: Any) -> bool:
+    """Whether `tools` is a list of client-run tool definitions.
+
+    A namespace is a definition whose own `tools` are held to the same rule.
+    Nothing else inside a definition is read: its parameter schema may name a
+    property `tools` without being one.
+    """
+    if not isinstance(tools, list):
+        return False
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") not in CLIENT_RUN_TOOL_TYPES:
+            return False
+        if tool["type"] == "namespace" and not client_run_tool_list(tool.get("tools")):
+            return False
+    return True
+
+
+def client_run_tools_only(request: dict[str, Any]) -> bool:
+    """Whether every tool list the request carries holds only client-run tools.
+
+    That is the top-level `tools`, and any `tools` field on an object anywhere
+    in `input`, which is where a Responses Lite request carries its
+    `additional_tools`. The output schema under `text` is not a tool list and
+    is not read.
+    """
+    if "tools" in request and not client_run_tool_list(request["tools"]):
+        return False
+    pending = [request.get("input")]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, dict):
+            if "tools" in current and not client_run_tool_list(current["tools"]):
+                return False
+            pending.extend(value for name, value in current.items() if name != "tools")
+    return True
 
 
 @dataclass(frozen=True)
@@ -752,20 +797,19 @@ class _Handler(BaseHTTPRequestHandler):
             # default, which is not the effort this review was configured for.
             if offered != effort:
                 return f"this broker serves only reasoning effort {effort}", "unexpected reasoning effort"
-        tools = request.get("tools")
-        if tools is not None:
-            # Pinned Codex may send client-run function tools in `tools`.
-            # What this refuses is a hosted tool, which the provider would run
-            # on the requester's behalf, and which is how a process in the namespace
-            # would give the reviewer the web research the policy says it does
-            # not have. It is one layer and not a proof: a hosted tool smuggled
-            # into `input` by a future client shape is not inspected here.
-            if not isinstance(tools, list):
-                return "this broker serves only client-run tools", "unexpected tools"
-            for tool in tools:
-                kind = tool.get("type") if isinstance(tool, dict) else None
-                if kind not in CLIENT_RUN_TOOL_TYPES:
-                    return "this broker serves only client-run tools", "unexpected tools"
+        # Pinned Codex sends client-run tools: in `tools` for a classic
+        # request, and for a Responses Lite one in an `additional_tools` input
+        # item, grouped into namespaces. What this refuses is a hosted tool,
+        # which the provider would run on the requester's behalf, and which is
+        # how a process in the namespace would give the reviewer the web
+        # research the policy says it does not have. Every `tools` field at any
+        # depth is a tool list and is held to that rule, so a definition is
+        # inspected wherever a client shape puts it.
+        if not client_run_tools_only(request):
+            return "this broker serves only client-run tools", "unexpected tools"
+        choice = request.get("tool_choice")
+        if choice is not None and not (isinstance(choice, str) and choice in TOOL_CHOICE_MODES):
+            return "this broker serves only client-run tools", "unexpected tools"
         return None
 
     def _forwarded_body(self, body: bytes) -> bytes | None:

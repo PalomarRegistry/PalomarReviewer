@@ -95,9 +95,11 @@ class EngineConfigurationTests(unittest.TestCase):
                 "-c",
                 'web_search="disabled"',
                 "-c",
-                "features.multi_agent=false",
+                "agents.enabled=false",
                 "-c",
                 'model_reasoning_summary="none"',
+                "-c",
+                'model_verbosity="medium"',
                 "-c",
                 "model_reasoning_effort=high",
                 "-",
@@ -445,12 +447,12 @@ class EngineExecutionTests(unittest.TestCase):
 
     def test_a_codex_that_is_not_the_pinned_one_does_not_run(self):
         """Every header and route assumption was read off one release."""
-        with mock.patch.object(engine, "codex_version", return_value="codex-cli 0.147.0"):
+        with mock.patch.object(engine, "codex_version", return_value="codex-cli 0.173.0"):
             engine.require_pinned_codex()
-        for found in ("codex-cli 0.148.0", "codex-cli 0.146.9", "", "codex 0.147.0"):
+        for found in ("codex-cli 0.174.0", "codex-cli 0.172.9", "", "codex 0.173.0"):
             with self.subTest(version=found):
                 with mock.patch.object(engine, "codex_version", return_value=found):
-                    with self.assertRaisesRegex(engine.EngineError, "0.147.0"):
+                    with self.assertRaisesRegex(engine.EngineError, "0.173.0"):
                         engine.require_pinned_codex()
 
     def test_the_prompt_cache_key_follows_the_shared_prefix_and_nothing_else(self):

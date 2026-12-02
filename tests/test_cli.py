@@ -12784,6 +12784,12 @@ class RequeueReviewTests(unittest.TestCase):
 
     def test_the_stored_out_of_credits_error_is_recognised(self):
         self.assertTrue(cli.credit_exhausted_error(CREDIT_ERROR))
+        # Codex 0.173 reports an exhausted credit balance in its own words.
+        self.assertTrue(
+            cli.credit_exhausted_error(
+                "bwrap failed (1): ERROR: Quota exceeded. Check your plan and billing details."
+            )
+        )
         self.assertFalse(cli.credit_exhausted_error("engine exploded"))
         self.assertFalse(cli.credit_exhausted_error(None))
 
