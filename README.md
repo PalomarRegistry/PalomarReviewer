@@ -306,6 +306,24 @@ may continue over the queue it derived after a refused cache write, because the
 concurrent live index remains intact for its next pass. A pass that cannot
 enumerate its work fails; it never reports having found nothing.
 
+A review is attempted at most three times; after that the record moves to the
+terminal `review-failed` status and leaves the queue. When the cause was outside
+the submission, such as the model provider's account running out of credit, an
+operator who has fixed the cause sends it back with `palomar-review
+requeue-review`. `--submission ID` selects one `review-failed` record whatever
+its stored error. `--credit-exhausted` selects every public `review-failed`
+record whose `review_error` contains the provider's "You have no credits
+remaining" refusal (confidential records keep that text outside State and must
+be named one at a time), and `--failed-since 2026-11-30T00:00:00Z` narrows
+either to failures recorded at or after that instant. The command only reports
+what it would do unless given `--apply` with `PALOMAR_ALLOW_STATE_WRITES=1`.
+Applied, it adds the ids to `index/open.json` first and then moves each record
+to `awaiting-review` with `review_attempts` reset to zero and the stored error
+and retry backoff cleared, recording "The automated review will be tried again"
+on the status page. Every write is conditional on the blob it read, and anything
+not `review-failed`, including a withdrawn submission, is refused. The State
+workflow's `requeue_review` input runs the single-submission form.
+
 The current rubric contract is schema version 10. The reviewer temporarily also
 accepts versions 7, 8, and 9 so existing reviews and the separately deployed
 policy can roll forward safely; new policy work targets version 10. It rejects

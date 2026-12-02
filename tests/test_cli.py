@@ -12562,3 +12562,144 @@ class ChallengeLibraryTests(unittest.TestCase):
             "`/libraries/leanprover-community/mathlib4`",
             prompt,
         )
+
+
+CREDIT_ERROR = (
+    '/usr/bin/bwrap --die-with-parent --new-session failed (1): '
+    '{"type":"thread.started","thread_id":"01a22bab"}\n{"type":"turn.started"}\n'
+    '{"type":"error","message":"Reconnecting... 1/5 (stream disconnected before '
+    'completion: You have no credits remaining. Add credits to continue '
+)
+
+
+class RequeueReviewTests(unittest.TestCase):
+    """Operator recovery for reviews abandoned for a reason outside the submission."""
+
+    def record(self, submission_id, status="review-failed", error=CREDIT_ERROR,
+               failed_at="2026-11-30T08:58:51Z", **fields):
+        return {
+            "id": submission_id,
+            "status": status,
+            "events": [{"at": failed_at, "status": status, "note": "x"}],
+            "review_attempts": 3,
+            "review_error": error,
+            "review_retry_after": "2026-11-30T09:28:51Z",
+            "_blob_sha": f"sha-{submission_id}",
+            **fields,
+        }
+
+    def requeue(self, records, *, apply=False, candidates=None, **options):
+        args = SimpleNamespace(
+            submission=options.get("submission"),
+            credit_exhausted=options.get("credit_exhausted", False),
+            failed_since=options.get("failed_since"),
+            apply=apply,
+        )
+        index = {"schema_version": 1, "open": ["zzzzzzzzzzzz"], "_blob_sha": "index-sha"}
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cli, "_review_failed_ids",
+                return_value=candidates if candidates is not None else list(records),
+            ),
+            mock.patch.object(
+                cli, "submission_states",
+                side_effect=lambda ids: {name: records.get(name) for name in ids},
+            ),
+            mock.patch.object(cli, "open_index", return_value=index),
+            mock.patch.object(cli, "put_state", return_value="new-sha") as write,
+            contextlib.redirect_stdout(output),
+        ):
+            result = cli.requeue_review(args)
+        return result, write, output.getvalue()
+
+    def test_the_stored_out_of_credits_error_is_recognised(self):
+        self.assertTrue(cli.credit_exhausted_error(CREDIT_ERROR))
+        self.assertFalse(cli.credit_exhausted_error("engine exploded"))
+        self.assertFalse(cli.credit_exhausted_error(None))
+
+    def test_a_preview_selects_only_credit_failures_and_writes_nothing(self):
+        records = {
+            "aaaaaaaaaaaa": self.record("aaaaaaaaaaaa"),
+            "bbbbbbbbbbbb": self.record("bbbbbbbbbbbb", error="declaration coverage must match"),
+            "cccccccccccc": self.record("cccccccccccc", status="withdrawn"),
+            "dddddddddddd": self.record("dddddddddddd", visibility="confidential", error=None),
+        }
+        result, write, output = self.requeue(records, credit_exhausted=True)
+        self.assertEqual(result, 0)
+        write.assert_not_called()
+        self.assertIn("would requeue 1 for review", output)
+        self.assertIn("aaaaaaaaaaaa", output)
+        self.assertNotIn("bbbbbbbbbbbb", output)
+
+    def test_failed_since_leaves_older_failures_alone(self):
+        records = {
+            "aaaaaaaaaaaa": self.record("aaaaaaaaaaaa", failed_at="2026-08-24T07:42:33Z"),
+            "bbbbbbbbbbbb": self.record("bbbbbbbbbbbb"),
+        }
+        _, _, output = self.requeue(
+            records, credit_exhausted=True, failed_since="2026-11-30T00:00:00Z"
+        )
+        self.assertIn("would requeue 1 for review", output)
+        self.assertIn("bbbbbbbbbbbb", output)
+        self.assertNotIn("aaaaaaaaaaaa", output)
+
+    def test_apply_queues_first_then_resets_the_attempt_budget(self):
+        records = {"aaaaaaaaaaaa": self.record("aaaaaaaaaaaa")}
+        with mock.patch.dict(os.environ, {"PALOMAR_ALLOW_STATE_WRITES": "1"}):
+            result, write, _ = self.requeue(records, apply=True, credit_exhausted=True)
+        self.assertEqual(result, 0)
+        index_write, state_write = write.call_args_list
+        self.assertEqual(index_write.args[0], cli.OPEN_INDEX_PATH)
+        self.assertEqual(index_write.args[1]["open"], ["zzzzzzzzzzzz", "aaaaaaaaaaaa"])
+        self.assertEqual(index_write.kwargs["blob_sha"], "index-sha")
+        self.assertEqual(state_write.args[0], "submissions/aaaaaaaaaaaa/state.json")
+        self.assertEqual(state_write.kwargs["blob_sha"], "sha-aaaaaaaaaaaa")
+        updated = state_write.args[1]
+        self.assertEqual(updated["status"], "awaiting-review")
+        self.assertEqual(updated["review_attempts"], 0)
+        self.assertIsNone(updated["review_error"])
+        self.assertIsNone(updated["review_retry_after"])
+        self.assertEqual(updated["events"][-1]["note"], "The automated review will be tried again")
+        # The auto pass selects it: waiting, not exhausted, not cooling.
+        self.assertFalse(cli._exhausted_review(updated))
+        self.assertFalse(cli._cooling_review(updated))
+
+    def test_apply_without_state_write_authority_is_refused(self):
+        records = {"aaaaaaaaaaaa": self.record("aaaaaaaaaaaa")}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PALOMAR_ALLOW_STATE_WRITES", None)
+            with self.assertRaisesRegex(ReviewerError, "PALOMAR_ALLOW_STATE_WRITES"):
+                self.requeue(records, apply=True, credit_exhausted=True)
+
+    def test_one_submission_any_failure_reason_but_only_from_review_failed(self):
+        records = {
+            "aaaaaaaaaaaa": self.record("aaaaaaaaaaaa", error="engine exploded"),
+            "bbbbbbbbbbbb": self.record("bbbbbbbbbbbb", status="withdrawn"),
+            "cccccccccccc": self.record("cccccccccccc", status="awaiting-review"),
+        }
+        result, write, output = self.requeue(records, submission="aaaaaaaaaaaa")
+        self.assertEqual(result, 0)
+        self.assertIn("would requeue 1", output)
+        for refused in ("bbbbbbbbbbbb", "cccccccccccc", "dddddddddddd"):
+            with self.subTest(refused), self.assertRaisesRegex(ReviewerError, "nothing was requeued"):
+                self.requeue(records, submission=refused)
+
+    def test_a_withdrawn_confidential_submission_is_refused(self):
+        records = {"aaaaaaaaaaaa": self.record("aaaaaaaaaaaa", visibility="confidential")}
+        with (
+            mock.patch.object(cli, "confidential_withdrawn", return_value=True),
+            self.assertRaisesRegex(ReviewerError, "withdrawn"),
+        ):
+            self.requeue(records, submission="aaaaaaaaaaaa")
+
+    def test_the_parser_requires_exactly_one_selection(self):
+        parser = cli.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            for argv in (["requeue-review"],
+                         ["requeue-review", "--submission", "aaaaaaaaaaaa", "--credit-exhausted"]):
+                with self.subTest(argv), self.assertRaises(SystemExit):
+                    parser.parse_args(argv)
+        args = parser.parse_args(["requeue-review", "--credit-exhausted"])
+        self.assertIs(args.func, cli.requeue_review)
+        self.assertFalse(args.apply)
