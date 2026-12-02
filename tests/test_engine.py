@@ -97,6 +97,8 @@ class EngineConfigurationTests(unittest.TestCase):
                 "-c",
                 "features.multi_agent=false",
                 "-c",
+                'model_reasoning_summary="none"',
+                "-c",
                 "model_reasoning_effort=high",
                 "-",
             ],
