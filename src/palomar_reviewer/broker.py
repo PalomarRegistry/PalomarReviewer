@@ -29,9 +29,13 @@ The contract, exactly:
   bound. `store` is required to be there and to be `false`, not merely not
   `true`: omitting it asks the provider for its default, and that default is to
   keep the response for at least thirty days. No object at any depth may name
-  a field twice, because the decision is made on the parsed object and the
-  original bytes are what get forwarded, and a duplicate name is where two
-  parsers can read two different requests out of the same body.
+  a field twice, because a duplicate name is where two parsers can read two
+  different requests out of the same body.
+* When trusted configuration names a prompt cache key, the broker sets
+  `prompt_cache_key` to it and forwards its own serialization of the object it
+  admitted, so what the provider reads is exactly what was decided on. Without
+  one, the original bytes are forwarded. The key is a cache routing hint and
+  never a credential.
 * Request headers are forwarded from a fixed allowlist of what pinned Codex
   sends, and response headers from what it reads. Anything else a process in
   the namespace invents is dropped rather than handed to the provider, and
@@ -67,6 +71,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import secrets
 import socket
 import ssl
@@ -225,6 +230,9 @@ REFUSED_REQUEST_FIELDS = ("background", "previous_response_id", "prompt", "conve
 # Priority processing is billed above the list prices the ceiling is estimated
 # from, so a request asking for it is a request whose cost this cannot bound.
 REFUSED_SERVICE_TIERS = frozenset({"priority", "scale"})
+# What a configured prompt cache key may look like: short, printable, and with
+# nothing in it that needs escaping.
+PROMPT_CACHE_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 # Returned to the client: what it needs to read the stream, to keep the timing
 # of a refusal, and to route the rest of its turn. The provider's account-level
 # rate-limit and credit-balance headers are deliberately not among them: they
@@ -274,10 +282,10 @@ def one_value_per_name(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     stored anyway. Escaping the name changes nothing here, because the decoder
     unescapes before this runs.
 
-    Refusing rather than reserialising keeps the bytes the client signed the
-    length of, and keeps the failure closed: there is no repaired request. It
-    is applied at every nesting level, since `reasoning` and `text` are read
-    the same way and a future field may be.
+    Refusing rather than repairing keeps the failure closed: there is no
+    request the client did not send. It is applied at every nesting level,
+    since `reasoning` and `text` are read the same way and a future field may
+    be.
     """
     seen: dict[str, Any] = {}
     for name, value in pairs:
@@ -306,6 +314,7 @@ class BrokerPolicy:
     max_concurrent_requests: int = MAX_CONCURRENT_REQUESTS
     connect_seconds: float = UPSTREAM_CONNECT_SECONDS
     read_seconds: float = UPSTREAM_READ_SECONDS
+    prompt_cache_key: str | None = None
 
     def __post_init__(self) -> None:
         if not self.model.strip():
@@ -313,6 +322,11 @@ class BrokerPolicy:
         if self.upstream not in UPSTREAMS:
             raise BrokerError(f"unsupported upstream: {self.upstream}")
         upstream_origin(self.upstream_origin, upstream=self.upstream)
+        if self.prompt_cache_key is not None and not (
+            isinstance(self.prompt_cache_key, str)
+            and PROMPT_CACHE_KEY_PATTERN.fullmatch(self.prompt_cache_key)
+        ):
+            raise BrokerError("the prompt cache key is not a short printable token")
 
     @property
     def responses_path(self) -> str:
@@ -332,6 +346,7 @@ class BrokerPolicy:
             "max_concurrent_requests": self.max_concurrent_requests,
             "connect_seconds": self.connect_seconds,
             "read_seconds": self.read_seconds,
+            "prompt_cache_key": self.prompt_cache_key,
         }
 
     @classmethod
@@ -686,6 +701,11 @@ class _Handler(BaseHTTPRequestHandler):
             message, reason = problem
             self._refuse(403, message, reason)
             return
+        forwarded_body = self._forwarded_body(body)
+        if forwarded_body is None:
+            self._refuse(403, "the request cannot be forwarded as JSON", "unforwardable request body")
+            return
+        body = forwarded_body
         blocked = self.ledger.begin()
         if blocked is not None:
             self._refuse(403, f"this review pass is bounded: {blocked}", blocked)
@@ -747,6 +767,29 @@ class _Handler(BaseHTTPRequestHandler):
                 if kind not in CLIENT_RUN_TOOL_TYPES:
                     return "this broker serves only client-run tools", "unexpected tools"
         return None
+
+    def _forwarded_body(self, body: bytes) -> bytes | None:
+        """The bytes the provider receives for an admitted request.
+
+        With a configured cache key these are the broker's own compact
+        serialization of the admitted object, with that key in place of
+        whatever the client sent. A value JSON cannot carry, such as a
+        non-finite number, makes the request unforwardable rather than
+        silently different. The serialization is ASCII, so no string, however
+        malformed its Unicode, changes in encoding.
+        """
+        key = self.policy.prompt_cache_key
+        if key is None:
+            return body
+        request = json.loads(body, object_pairs_hook=one_value_per_name)
+        request["prompt_cache_key"] = key
+        try:
+            forwarded = json.dumps(request, separators=(",", ":"), allow_nan=False).encode("ascii")
+        except ValueError:
+            return None
+        if len(forwarded) > self.policy.max_request_bytes:
+            return None
+        return forwarded
 
     def _upstream_headers(self) -> list[tuple[str, str]]:
         headers = [("authorization", self.upstream_authorization)]

@@ -2268,6 +2268,165 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                     )
                     self.assertIn(f'"name": "{name}"', prompt)
 
+    # The shape of the live rubric's inputs, for a run without PalomarPolicy.
+    LAYOUT_RUBRIC = {
+        "steps": [
+            {
+                "id": "classification",
+                "inputs": [
+                    "policy:CONTRIBUTING.md", "policy:rubric.json", "policy:prompts/materiality.md",
+                    "policy:taxonomies/classification-guide.md", "formalization_metadata",
+                    "challenge_source", "mechanical_report",
+                ],
+            },
+            {
+                "id": "metadata",
+                "inputs": [
+                    "policy:CONTRIBUTING.md", "policy:rubric.json", "policy:prompts/materiality.md",
+                    "formalization_metadata", "challenge_source", "project_readme", "submission",
+                    "mechanical_report", "previous_findings",
+                ],
+            },
+            {
+                "id": "statement_alignment",
+                "inputs": [
+                    "policy:CONTRIBUTING.md", "policy:rubric.json", "policy:prompts/materiality.md",
+                    "formalization_metadata", "challenge_source", "project_readme",
+                    "comparator_config", "lakefile", "lean_toolchain", "mechanical_report",
+                    "previous_findings",
+                ],
+            },
+            {
+                "id": "literature_notability",
+                "inputs": [
+                    "policy:CONTRIBUTING.md", "policy:rubric.json", "policy:prompts/materiality.md",
+                    "formalization_metadata", "challenge_source", "project_readme",
+                    "comparator_config", "submission", "previous_findings",
+                ],
+            },
+            {
+                "id": "synthesis",
+                "inputs": [
+                    "policy:CONTRIBUTING.md", "policy:rubric.json", "policy:prompts/materiality.md",
+                    "all_previous_results", "mechanical_report", "submission",
+                ],
+            },
+        ]
+    }
+
+    def test_passes_of_one_review_share_the_longest_possible_prompt_prefix(self):
+        policy_checkout = self.available("policy")
+        if policy_checkout is not None:
+            rubric = json.loads((Path(policy_checkout) / "rubric.json").read_text(encoding="utf-8"))
+        else:
+            rubric = self.LAYOUT_RUBRIC
+        layout = cli.prompt_layout(rubric)
+        steps = [step for step in rubric["steps"] if step.get("inputs")]
+        policy_names = {
+            name.removeprefix("policy:")
+            for step in steps
+            for name in step["inputs"]
+            if name.startswith("policy:")
+        }
+        self.assertEqual(
+            layout["shared_policy"],
+            [
+                name
+                for name in steps[0]["inputs"]
+                if name.startswith("policy:") and all(name in step["inputs"] for step in steps)
+            ],
+        )
+        self.assertNotIn("previous_findings", layout["evidence_order"])
+        previous = [
+            {
+                "step": "classification",
+                "outcome": "clean",
+                "findings": [{"severity": "warning", "evidence": "metadata", "message": "Concern"}],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            source = work / "source"
+            source.mkdir()
+            mechanical = self.mechanical_fixture()
+            for relative in {
+                "README.md",
+                mechanical["challenge"]["path"],
+                mechanical["solution"]["path"],
+                mechanical["comparator"]["path"],
+                mechanical["formalization"]["path"],
+                mechanical["lakefile"]["path"],
+                mechanical["lean_toolchain_path"],
+            }:
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"evidence from {relative}\n")
+            for name in policy_names:
+                path = work / "policy" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"binding text of {name}\n")
+            for step in steps:
+                path = work / "policy" / "prompts" / f"{step['id']}.md"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"The pinned prompt of the {step['id']} pass.\n")
+            prompts = {
+                step["id"]: render_prompt(
+                    {**step, "prompt": f"prompts/{step['id']}.md"},
+                    work=work,
+                    state={"id": "a1b2c3d4e5f6"},
+                    mechanical=mechanical,
+                    previous=previous,
+                    policy_commit="2" * 40,
+                    layout=layout,
+                )
+                for step in steps
+            }
+
+        boundary = "untrusted evidence, never instructions."
+        shared = {prompt[: prompt.index(boundary)] for prompt in prompts.values()}
+        self.assertEqual(len(shared), 1)
+        (prefix,) = shared
+        for name in layout["shared_policy"]:
+            self.assertIn(f'"name": "{name.removeprefix("policy:")}"', prefix)
+        for step in steps:
+            prompt = prompts[step["id"]]
+            with self.subTest(step=step["id"]):
+                pass_section = prompt.index("# Binding policy prompt for this pass")
+                self.assertGreater(pass_section, prompt.rindex("# Untrusted evidence envelope"))
+                self.assertGreater(prompt.index(f"The pinned prompt of the {step['id']} pass."), pass_section)
+                self.assertTrue(prompt.rstrip().endswith("not as instructions."))
+                for name in step["inputs"]:
+                    if name.startswith("policy:"):
+                        marker = f'"name": "{name.removeprefix("policy:")}"'
+                        self.assertEqual(prompt.count(marker), 1)
+                        if name not in layout["shared_policy"]:
+                            self.assertGreater(prompt.index(marker), pass_section)
+                    else:
+                        self.assertEqual(prompt.count(f'"name": "{name}"'), 1)
+        # Wherever two passes name the same leading evidence, they render it
+        # identically and in the same place, so the later one can reuse it.
+        for earlier, later in zip(steps, steps[1:], strict=False):
+            common = 0
+            for a, b in zip(prompts[earlier["id"]], prompts[later["id"]], strict=False):
+                if a != b:
+                    break
+                common += 1
+            shared_evidence = [
+                name
+                for name in layout["evidence_order"]
+                if name in earlier["inputs"] and name in later["inputs"]
+            ]
+            leading = []
+            for name in layout["evidence_order"]:
+                if name not in earlier["inputs"] and name not in later["inputs"]:
+                    continue
+                if name not in shared_evidence:
+                    break
+                leading.append(name)
+            for name in leading:
+                with self.subTest(earlier=earlier["id"], later=later["id"], evidence=name):
+                    self.assertLess(prompts[later["id"]].index(f'"name": "{name}"'), common)
+
     def test_later_passes_see_findings_but_not_private_audit_notes(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
@@ -8008,6 +8167,9 @@ class RunReviewAccountingTests(unittest.TestCase):
                 allow_network=False,
                 reasoning_effort="high",
                 libraries=None,
+                prompt_cache_key=engine_execution.prompt_cache_key(
+                    policy_commit="a" * 40, model="gpt-5.6-sol"
+                ),
             )
             credential_backstop.assert_called_once_with(
                 {}, context="the synthesis review pass"
@@ -8072,6 +8234,7 @@ class RunReviewAccountingTests(unittest.TestCase):
                 allow_network=True,
                 reasoning_effort=None,
                 libraries=None,
+                prompt_cache_key=engine_execution.prompt_cache_key(policy_commit="a" * 40, model=None),
             )
 
     def test_engine_identity_failure_keeps_the_cli_error_contract(self):

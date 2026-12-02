@@ -303,6 +303,55 @@ class ForwardingTests(unittest.TestCase):
         self.assertEqual(summary["refusals"], {})
         self.assertGreater(summary["estimated_usd"], 0)
 
+    def test_a_configured_cache_key_replaces_the_clients_own(self):
+        key = "palomar-0123456789abcdef"
+        with FakeUpstream() as upstream:
+            policy = broker.BrokerPolicy(
+                model=MODEL, upstream_origin=upstream.origin, prompt_cache_key=key
+            )
+            sent = {
+                "model": MODEL,
+                "stream": True,
+                "store": False,
+                "prompt_cache_key": "a-per-session-key",
+                "input": [{"type": "message", "content": "∀ x, x = x \ud800"}],
+                "temperature": 0.5,
+            }
+            with running_broker(policy) as (base, ledger, _server):
+                status, _headers, _body = request(base, body=sent)
+                without = {key: value for key, value in sent.items() if key != "prompt_cache_key"}
+                self.assertEqual(request(base, body=without)[0], 200)
+                unrepresentable = b'{"model":"%s","stream":true,"store":false,"x":NaN}' % (
+                    MODEL.encode()
+                )
+                self.assertEqual(request(base, body=unrepresentable)[0], 403)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(upstream.requests), 2)
+        for forwarded in upstream.requests:
+            received = json.loads(forwarded["body"])
+            self.assertEqual(received["prompt_cache_key"], key)
+            self.assertEqual(int(forwarded["headers"]["content-length"]), len(forwarded["body"]))
+            forwarded["body"].decode("ascii")
+        self.assertEqual(json.loads(upstream.requests[0]["body"]), {**sent, "prompt_cache_key": key})
+        self.assertEqual(ledger.summary()["refusals"], {"unforwardable request body": 1})
+
+    def test_without_a_cache_key_the_clients_bytes_are_forwarded(self):
+        with FakeUpstream() as upstream:
+            policy = broker.BrokerPolicy(model=MODEL, upstream_origin=upstream.origin)
+            sent = b'{"model": "%s", "stream": true, "store": false, "prompt_cache_key": "s"}' % (
+                MODEL.encode()
+            )
+            with running_broker(policy) as (base, _ledger, _server):
+                self.assertEqual(request(base, body=sent)[0], 200)
+        self.assertEqual(upstream.requests[0]["body"], sent)
+
+    def test_a_cache_key_must_be_a_short_printable_token(self):
+        for key in ("", "has space", "x" * 65, "quote\"", "line\nbreak", 7):
+            with self.subTest(key=key), self.assertRaisesRegex(broker.BrokerError, "cache key"):
+                broker.BrokerPolicy(model=MODEL, prompt_cache_key=key)
+        policy = broker.BrokerPolicy(model=MODEL, prompt_cache_key="palomar-abc:1.2_3")
+        self.assertEqual(broker.BrokerPolicy.from_json(policy.as_json()), policy)
+
     def test_the_stream_reaches_the_client_before_it_has_finished(self):
         """A boundary that buffered the answer whole would stall every pass."""
         released = threading.Event()
@@ -1304,6 +1353,45 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
             body = json.loads(seen["body"])
             self.assertEqual(body["model"], PRODUCTION_MODEL)
             self.assertEqual(body["reasoning"], {"effort": "medium"})
+
+    def test_every_pass_of_a_review_sends_one_cache_key(self):
+        """Pinned Codex keys each request by its own session; the broker replaces that."""
+        self.require("sandbox", "codex")
+        key = engine.prompt_cache_key(policy_commit="2" * 40, model=PRODUCTION_MODEL)
+        with (
+            FakeUpstream(self.responses({"turns": 0})) as upstream,
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("a submitted repository\n", encoding="utf-8")
+            subprocess.run(["git", "init", "--quiet"], cwd=source, check=True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    broker.UPSTREAM_KEY_ENV: UPSTREAM_CANARY,
+                    broker.UPSTREAM_ORIGIN_ENV: upstream.origin,
+                },
+            ):
+                for step in ("metadata", "synthesis"):
+                    engine.execute(
+                        f"Return the {step} result as JSON.",
+                        engine="codex",
+                        command=None,
+                        model=PRODUCTION_MODEL,
+                        cwd=source,
+                        schema=self.SCHEMA,
+                        raw_path=root / "raw" / f"{step}.txt",
+                        reasoning_effort="medium",
+                        prompt_cache_key=key,
+                    )
+
+        self.assertGreaterEqual(len(upstream.requests), 3)
+        sessions = {seen["headers"]["session-id"] for seen in upstream.requests}
+        self.assertEqual(len(sessions), 2)
+        for seen in upstream.requests:
+            self.assertEqual(json.loads(seen["body"])["prompt_cache_key"], key)
 
 
 if __name__ == "__main__":

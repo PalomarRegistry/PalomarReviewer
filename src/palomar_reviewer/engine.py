@@ -18,6 +18,7 @@ an operator says out loud that this run is not production.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -205,6 +206,22 @@ CODEX_PROVIDER_ID = "palomar_broker"
 PINNED_CODEX_VERSION = "0.147.0"
 CODEX_VERSION_LINE = f"codex-cli {PINNED_CODEX_VERSION}"
 CODEX_STREAM_IDLE_MS = int((model_broker.UPSTREAM_READ_SECONDS + 60) * 1000)
+
+
+def prompt_cache_key(*, policy_commit: str, model: str | None) -> str:
+    """The provider cache key every pass of every review under one policy shares.
+
+    Codex keys each request by its own session, so each pass, and each review,
+    started with a cold cache even where the requests began with the same
+    instructions, tools and binding policy. The provider routes a request to a
+    cache by its key together with the start of its prefix and serves only an
+    exact prefix match, so a key shared this widely lets one pass read what an
+    earlier one wrote without letting any content cross from one submission
+    to another. It changes with the policy, the model and the client, which
+    are the things that change that shared prefix.
+    """
+    material = "\0".join(("palomar-review", policy_commit, model or "", PINNED_CODEX_VERSION))
+    return "palomar-" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:40]
 
 
 def codex_platform_package() -> str:
@@ -871,6 +888,7 @@ def _run_brokered_codex(
     schema_name: str,
     output_name: str,
     libraries: Path | None = None,
+    prompt_cache_key: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """One Codex pass, authenticated only by a broker that outlives nothing.
 
@@ -910,6 +928,7 @@ def _run_brokered_codex(
             reasoning_effort=reasoning_effort,
             upstream=upstream,
             upstream_origin=model_broker.configured_upstream_origin(upstream=upstream),
+            prompt_cache_key=prompt_cache_key,
         )
     except model_broker.BrokerError as error:
         raise EngineError(f"the loopback model broker failed: {error}") from error
@@ -978,6 +997,7 @@ def _execute(
     reasoning_effort: str | None = None,
     allow_network: bool = False,
     libraries: Path | None = None,
+    prompt_cache_key: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Implement one engine pass behind the public operational-error boundary."""
     validate_config(engine, command)
@@ -1004,6 +1024,7 @@ def _execute(
             schema_name=schema_path.name,
             output_name=output_path.name,
             libraries=libraries,
+            prompt_cache_key=prompt_cache_key,
         )
         (raw_path.parent / f"{raw_path.stem}.events.jsonl").write_text(
             events, encoding="utf-8"
@@ -1069,6 +1090,7 @@ def execute(
     reasoning_effort: str | None = None,
     allow_network: bool = False,
     libraries: Path | None = None,
+    prompt_cache_key: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one engine pass, exposing expected operational failures as EngineError."""
     try:
@@ -1083,6 +1105,7 @@ def execute(
             reasoning_effort=reasoning_effort,
             allow_network=allow_network,
             libraries=libraries,
+            prompt_cache_key=prompt_cache_key,
         )
     except (OSError, UnicodeError) as error:
         raise EngineError(f"review engine I/O failed: {error}") from error
