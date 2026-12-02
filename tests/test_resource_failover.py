@@ -8,6 +8,7 @@ from palomar_reviewer import cli, resource_failover, workflow_recovery
 
 PROFILE = "palomar-namespace-16x32-v1"
 LABEL = resource_failover.NAMESPACE_PROFILES[PROFILE]
+AWS = "palomar-aws-r7i-16xlarge-v1"
 
 
 class ResourceEvidenceTests(unittest.TestCase):
@@ -49,18 +50,49 @@ class ResourceEvidenceTests(unittest.TestCase):
         self.assertIsNone(resource_failover.timeout_evidence(jobs, run,
             {"execution": {"profile": "palomar-namespace-32x64-v1"}}))
 
-    def ingest(self, *, untrusted=False, missing=False, timed_out=False, mode="full", synthetic=False):
+    def test_aws_evidence_requires_the_operator_execution_that_chose_it(self):
+        aws = "palomar-aws-r7i-16xlarge-v1"
+        operator = {"execution": {"profile": aws, "operator": {"id": 477956, "login": "kim-em"}}}
+        report = {**self.report(), "execution_profile": aws, "verification_profile": {"id": aws}}
+        self.assertEqual(resource_failover.report_evidence(report, 42, operator),
+                         {"kind": "oom", "profile": aws, "run_id": 42})
+        automatic = {"execution": {"profile": aws, "automatic": {}}}
+        for state in (None, {}, automatic, {"execution": {"profile": PROFILE, "operator": {}}}):
+            with self.subTest(state=state):
+                self.assertIsNone(resource_failover.report_evidence(report, 42, state))
+        unnamed = {key: value for key, value in report.items() if key != "execution_profile"}
+        self.assertIsNone(resource_failover.report_evidence(unnamed, 42, {}))
+        run = {"databaseId": 42, "attempt": 1, "conclusion": "timed_out"}
+        job = {"name": "verify", "run_id": 42, "run_attempt": 1, "status": "completed",
+               "conclusion": "timed_out", "labels": [aws]}
+        jobs = {"total_count": 1, "jobs": [job]}
+        self.assertEqual(resource_failover.timeout_evidence(jobs, run, operator),
+                         {"kind": "timeout", "profile": aws, "run_id": 42})
+        self.assertIsNone(resource_failover.timeout_evidence(jobs, run, {}))
+        self.assertIsNone(resource_failover.timeout_evidence(jobs, run, automatic))
+        namespace = {"total_count": 1, "jobs": [{**job, "labels": [
+            LABEL, "namespace-features:container.privileged=true"]}]}
+        self.assertIsNone(resource_failover.timeout_evidence(namespace, run, operator))
+
+    def ingest(self, *, untrusted=False, missing=False, timed_out=False, mode="full", synthetic=False,
+               aws=False):
         state = {"id": "abcdefghijkl", "repository": "owner/project", "commit": "a" * 40,
                  "status": "verification-reporting" if mode == "full" else "preflight-reporting",
                  "run": {"id": 42}, "preflight_run": {"id": 42}}
+        if aws:
+            state["execution"] = {"attempt": "e" * 32, "profile": AWS,
+                                  "operator": {"id": 477956, "login": "kim-em"}}
         run = {"databaseId": 42, "url": "https://github.com/PalomarRegistry/PalomarSubmission/actions/runs/42",
                "attempt": 1, "conclusion": "timed_out" if timed_out else "failure"}
         jobs = {"total_count": 1, "jobs": [{"name": "verify", "run_id": 42, "run_attempt": 1,
             "status": "completed", "conclusion": "timed_out" if timed_out else "failure",
-            "labels": [LABEL, "namespace-features:container.privileged=true"]}]}
+            "labels": [AWS] if aws else [LABEL, "namespace-features:container.privileged=true"]}]}
         with tempfile.TemporaryDirectory() as raw:
             artifact = Path(raw) / "report.json"
             report = self.report()
+            if aws:
+                report.update(execution_profile=AWS, verification_profile={"id": AWS},
+                              execution_attempt="e" * 32)
             if synthetic:
                 del report["resource_failure"]
                 report["diagnostics"][0].update(owner="palomar", code="palomar.workflow_incomplete")
@@ -79,6 +111,14 @@ class ResourceEvidenceTests(unittest.TestCase):
         self.assertEqual(failure["resource_failure"], {"kind": "oom", "profile": PROFILE, "run_id": 42})
         self.assertFalse(failure["diagnostics"][0]["retryable"])
         self.assertIn("Contact Kim Morrison", failure["diagnostics"][0]["next_action"])
+
+    def test_operator_aws_resource_failure_is_recorded_without_larger_runner_advice(self):
+        for kwargs in ({}, {"missing": True, "timed_out": True}):
+            with self.subTest(**kwargs):
+                failure = self.ingest(aws=True, **kwargs)
+                self.assertEqual(failure["resource_failure"]["profile"], AWS)
+                self.assertFalse(failure["diagnostics"][0]["retryable"])
+                self.assertIn("operator-launched AWS attempt", failure["diagnostics"][0]["next_action"])
 
     def test_untrusted_run_and_preflight_cannot_authorize_escalation(self):
         self.assertNotIn("resource_failure", self.ingest(untrusted=True))
