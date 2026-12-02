@@ -4658,8 +4658,8 @@ def finished_with(record: dict[str, Any]) -> bool:
     afterwards, by a separate step with its own credential that may fail and be
     retried, so a registered record is finished only once that star is recorded.
 
-    A review that has been given up on needs a person. Somebody who revives one
-    by hand waits for the next rebuild, or deletes the index to have it sooner.
+    A review that has been given up on needs a person, who revives it with
+    `palomar-review requeue-review`; that command restores its queue entry.
     """
     if record.get("status") in FINISHED_STATUSES:
         try:
@@ -4731,20 +4731,7 @@ def rebuild_open_index() -> dict[str, Any]:
     base_blob_sha = _state_blob_sha(OPEN_INDEX_PATH)
     ids: list[str] = []
     with tempfile.TemporaryDirectory(prefix="palomar-state-") as work:
-        checkout = Path(work) / "state"
-        run(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "clone",
-                "--depth=1",
-                "--quiet",
-                f"https://github.com/{STATE_REPO}.git",
-                str(checkout),
-            ],
-            env=registry_git_environment(),
-        )
+        checkout = _clone_state(Path(work))
         for directory in sorted((checkout / "submissions").glob("*")):
             if not SUBMISSION_ID_RE.fullmatch(directory.name):
                 continue
@@ -4772,6 +4759,25 @@ def rebuild_open_index() -> dict[str, Any]:
     # finished with after any rebuild was silently never dropped.
     index["_blob_sha"] = _write_open_index(index, blob_sha=base_blob_sha)
     return index
+
+
+def _clone_state(work: Path) -> Path:
+    """A shallow checkout of State, for the sweeps that read every record."""
+    checkout = work / "state"
+    run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "clone",
+            "--depth=1",
+            "--quiet",
+            f"https://github.com/{STATE_REPO}.git",
+            str(checkout),
+        ],
+        env=registry_git_environment(),
+    )
+    return checkout
 
 
 def _state_blob_sha(path: str) -> str | None:
@@ -10725,6 +10731,162 @@ def retry_registration(args: argparse.Namespace) -> int:
     return 0
 
 
+# What Codex reports when the OpenAI organization's prepaid balance is spent.
+# Each attempt fails within seconds, so three attempts abandon a review that
+# nothing was wrong with; `review_error` keeps the first 500 characters of the
+# engine output, which include this sentence.
+CREDIT_EXHAUSTED_RE = re.compile(r"you have no credits remaining", re.IGNORECASE)
+
+
+def credit_exhausted_error(text: object) -> bool:
+    """Whether a stored review error is the provider's out-of-credits refusal."""
+    return isinstance(text, str) and CREDIT_EXHAUSTED_RE.search(text) is not None
+
+
+def _review_failed_at(record: dict[str, Any]) -> str | None:
+    """When the record last moved to `review-failed`, if it says."""
+    for event in reversed(record.get("events") or []):
+        if isinstance(event, dict) and event.get("status") == "review-failed":
+            stamp = event.get("at")
+            return stamp if isinstance(stamp, str) else None
+    return None
+
+
+def _requeue_refusal(
+    record: dict[str, Any] | None, *, credit_exhausted: bool, failed_since: str | None
+) -> str | None:
+    """Why a record may not be requeued for review, or None if it may."""
+    if record is None:
+        return "has no record"
+    status = record.get("status")
+    if status != "review-failed":
+        return f"is {status}, not review-failed"
+    if credit_exhausted:
+        if confidential_mode.is_confidential(record):
+            # Its error text is in the private bucket, not State. Requeue a
+            # confidential submission by id after reading that text.
+            return "is confidential; its stored error is not in State"
+        if not credit_exhausted_error(record.get("review_error")):
+            return "did not fail for want of API credits"
+    if failed_since is not None:
+        failed_at = _review_failed_at(record)
+        if failed_at is None or failed_at < failed_since:
+            return f"failed at {failed_at or 'an unrecorded time'}, before {failed_since}"
+    return None
+
+
+def _review_failed_ids() -> list[str]:
+    """Every submission whose State record is `review-failed`.
+
+    These are absent from the open index by design, so finding them costs one
+    shallow clone, the same read the queue rebuild makes.
+    """
+    ids: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="palomar-state-") as work:
+        checkout = _clone_state(Path(work))
+        for directory in sorted((checkout / "submissions").glob("*")):
+            if not SUBMISSION_ID_RE.fullmatch(directory.name):
+                continue
+            try:
+                record = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and record.get("status") == "review-failed":
+                ids.append(directory.name)
+    return ids
+
+
+def requeue_review(args: argparse.Namespace) -> int:
+    """Return abandoned reviews to the queue with a fresh attempt budget.
+
+    `review-failed` is terminal because a review that keeps failing must stop
+    spending tokens. When the cause was outside the submission, such as the
+    provider account running out of credit, an operator who has fixed the
+    cause sends it back here. Without `--apply` this only reports what it
+    would do.
+    """
+    submission_id = getattr(args, "submission", None)
+    credit_exhausted = bool(getattr(args, "credit_exhausted", False))
+    failed_since = getattr(args, "failed_since", None)
+    if (submission_id is None) == (not credit_exhausted):
+        raise ReviewerError("name exactly one of --submission or --credit-exhausted")
+    if failed_since is not None and not TIMESTAMP_RE.fullmatch(failed_since):
+        raise ReviewerError("--failed-since must be a UTC instant such as 2026-11-30T00:00:00Z")
+    if submission_id is not None:
+        if not SUBMISSION_ID_RE.fullmatch(str(submission_id)):
+            raise ReviewerError("submission id is malformed")
+        candidates = [str(submission_id)]
+    else:
+        candidates = _review_failed_ids()
+    apply = bool(getattr(args, "apply", False))
+    if apply and os.environ.get("PALOMAR_ALLOW_STATE_WRITES") != "1":
+        raise ReviewerError(
+            "requeue-review --apply changes live records: set PALOMAR_ALLOW_STATE_WRITES=1"
+        )
+
+    # Selection is decided on the live records, with the blob each was read at,
+    # so a write cannot overwrite a withdrawal or another change made since.
+    states = submission_states(candidates) if candidates else {}
+    selected: list[dict[str, Any]] = []
+    for candidate in candidates:
+        record = states.get(candidate)
+        refusal = _requeue_refusal(
+            record, credit_exhausted=credit_exhausted, failed_since=failed_since
+        )
+        if refusal is None and record is not None and confidential_withdrawn(record):
+            refusal = "has been withdrawn"
+        if refusal is not None:
+            if submission_id is not None:
+                raise ReviewerError(f"{candidate} {refusal}; nothing was requeued")
+            continue
+        selected.append(record)
+
+    verb = "requeueing" if apply else "would requeue"
+    print(f"{len(candidates)} review-failed submission(s) examined; "
+          f"{verb} {len(selected)} for review")
+    for record in selected:
+        print(f"{record['id']}\tfailed {_review_failed_at(record) or 'at an unrecorded time'}")
+    if not apply or not selected:
+        if not apply and selected:
+            print("preview only: rerun with --apply and PALOMAR_ALLOW_STATE_WRITES=1 to requeue")
+        return 0
+
+    # Queue first, as `retry-registration` does: a record moved before its
+    # queue entry exists would wait for the weekly rebuild, while an entry
+    # whose record stays review-failed is simply dropped by the next pass.
+    index = open_index()
+    missing = [record["id"] for record in selected if record["id"] not in index["open"]]
+    if missing:
+        updated_index = {key: value for key, value in index.items() if key != "_blob_sha"}
+        updated_index["open"] = [*index["open"], *missing]
+        put_state(
+            OPEN_INDEX_PATH,
+            updated_index,
+            f"Requeue {len(missing)} abandoned review(s)",
+            blob_sha=index.get("_blob_sha"),
+        )
+
+    failures = 0
+    for record in selected:
+        try:
+            advance_state(
+                record,
+                "awaiting-review",
+                "The automated review will be tried again",
+                review_attempts=0,
+                review_error=None,
+                review_retry_after=None,
+            )
+            print(f"requeued review for {record['id']}")
+        except ReviewerError as error:
+            failures += 1
+            log_record_failure(
+                record, "requeueing review", error,
+                f"error: requeueing review of {record['id']} failed: {error}", file=sys.stderr,
+            )
+    return 1 if failures else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="palomar-review")
     parser.add_argument(
@@ -10833,6 +10995,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     retry_parser.add_argument("--submission", type=str, required=True)
     retry_parser.set_defaults(func=retry_registration)
+    requeue_parser = commands.add_parser(
+        "requeue-review",
+        help="send review-failed submissions back for review after their cause is fixed",
+    )
+    requeue_selection = requeue_parser.add_mutually_exclusive_group(required=True)
+    requeue_selection.add_argument("--submission", type=str)
+    requeue_selection.add_argument(
+        "--credit-exhausted",
+        action="store_true",
+        help="select every public review-failed record whose error is the provider's "
+        "out-of-credits refusal",
+    )
+    requeue_parser.add_argument(
+        "--failed-since",
+        help="only records that reached review-failed at or after this UTC instant",
+    )
+    requeue_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="write the change (needs PALOMAR_ALLOW_STATE_WRITES=1); otherwise preview",
+    )
+    requeue_parser.set_defaults(func=requeue_review)
     locks_parser = commands.add_parser(
         "registration-locks",
         help="list durable registration allocation locks",
