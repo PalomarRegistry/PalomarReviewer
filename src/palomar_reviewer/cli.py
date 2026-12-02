@@ -11007,8 +11007,14 @@ def retry_registration(args: argparse.Namespace) -> int:
 # What Codex reports when the OpenAI organization's prepaid balance is spent.
 # Each attempt fails within seconds, so three attempts abandon a review that
 # nothing was wrong with; `review_error` keeps the first 500 characters of the
-# engine output, which include this sentence.
-CREDIT_EXHAUSTED_RE = re.compile(r"you have no credits remaining", re.IGNORECASE)
+# engine output, which include this sentence. Codex 0.147 relays the provider's
+# own sentence; from 0.173 Codex classifies `insufficient_quota`,
+# `credit_balance_exhausted` and the organization and project spend limits as
+# quota exhaustion and prints its fixed sentence for that instead.
+CREDIT_EXHAUSTED_RE = re.compile(
+    r"you have no credits remaining|quota exceeded\. check your plan and billing details",
+    re.IGNORECASE,
+)
 
 
 def credit_exhausted_error(text: object) -> bool:
