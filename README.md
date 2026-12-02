@@ -824,6 +824,18 @@ counted, and what it refused, is recorded alongside the engine's own turn
 evidence in `spend.json`. Neither credential is written to a log, an artifact,
 an exception, or a returned header.
 
+The broker also sets the request's `prompt_cache_key`. Codex keys every request
+by its own session, so each pass started cold even where it began with the same
+Codex instructions, tools and binding policy as the pass before. The reviewer
+instead derives one key from the policy commit, the model and the pinned Codex
+release, which are what determine that shared prefix. The provider serves a
+cache read only for an exact prefix match, so the shared key lets a pass read
+what an earlier pass, or an earlier review under the same policy, already paid
+to write, and lets no submission's content stand in for another's. To set it the
+broker forwards its own compact ASCII serialization of the request it admitted,
+so what the provider reads is exactly what the broker decided on; a body JSON
+cannot carry, such as one with a non-finite number, is refused.
+
 Two details are the difference between a boundary and the appearance of one.
 The trusted reviewer, not the broker child, binds the loopback port and holds
 it for the whole pass: a broker that dies leaves a port nothing else can take,
@@ -924,6 +936,13 @@ the complete packet as an Actions artifact with a requested 90-day operational
 lifetime. That packet is operator evidence, not an author-access service or the
 24-hour registration-offer promise. Reviews are private, not confidential: they
 are readable by Palomar operators, by GitHub, and by the model provider.
+
+Each pass's prompt puts what the passes of a review share first, so that a
+later pass reuses the provider's cache of an earlier one: the binding policy
+documents every rubric step names, then the review context, then the evidence
+envelopes with the most widely used first and the earlier passes' results last,
+and only then the pass's own policy prompt, any policy document only that step
+names, its score ownership, and the binding instruction after all evidence.
 
 Submission metadata, Lean source, comments and identifiers, README text, the
 submitter's notes, and prior model results may contain prompt-injection

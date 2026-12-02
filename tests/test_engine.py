@@ -453,6 +453,44 @@ class EngineExecutionTests(unittest.TestCase):
                     with self.assertRaisesRegex(engine.EngineError, "0.147.0"):
                         engine.require_pinned_codex()
 
+    def test_the_prompt_cache_key_follows_the_shared_prefix_and_nothing_else(self):
+        key = engine.prompt_cache_key(policy_commit="2" * 40, model="gpt-6-sol")
+        self.assertEqual(key, engine.prompt_cache_key(policy_commit="2" * 40, model="gpt-6-sol"))
+        self.assertNotEqual(key, engine.prompt_cache_key(policy_commit="3" * 40, model="gpt-6-sol"))
+        self.assertNotEqual(key, engine.prompt_cache_key(policy_commit="2" * 40, model="gpt-6"))
+        with mock.patch.object(engine, "PINNED_CODEX_VERSION", "0.0.0"):
+            self.assertNotEqual(
+                key, engine.prompt_cache_key(policy_commit="2" * 40, model="gpt-6-sol")
+            )
+        engine.model_broker.BrokerPolicy(model="gpt-6-sol", prompt_cache_key=key)
+
+    def test_the_cache_key_reaches_the_broker_policy(self):
+        seen = {}
+
+        @contextlib.contextmanager
+        def started(*, policy, upstream_key):
+            seen["policy"] = policy
+            raise engine.model_broker.BrokerError("stop here")
+            yield
+
+        with tempfile.TemporaryDirectory() as directory, pinned_codex():
+            root = Path(directory)
+            with (
+                mock.patch.object(engine.model_broker, "started_broker", started),
+                self.assertRaisesRegex(engine.EngineError, "stop here"),
+            ):
+                engine.execute(
+                    "prompt",
+                    engine="codex",
+                    command=None,
+                    model="gpt-6-sol",
+                    cwd=root,
+                    schema={"type": "object"},
+                    raw_path=root / "raw" / "step.txt",
+                    prompt_cache_key="palomar-key",
+                )
+        self.assertEqual(seen["policy"].prompt_cache_key, "palomar-key")
+
     def test_a_pass_whose_broker_left_no_account_is_refused(self):
         turn = {
             "input_tokens": 1,
