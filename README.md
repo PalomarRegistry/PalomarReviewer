@@ -307,7 +307,19 @@ concurrent live index remains intact for its next pass. A pass that cannot
 enumerate its work fails; it never reports having found nothing.
 
 A review is attempted at most three times; after that the record moves to the
-terminal `review-failed` status and leaves the queue. When the cause was outside
+terminal `review-failed` status and leaves the queue. A review the model
+provider refuses because the account has no credits remaining is the exception:
+it is not the submission's failure, so the pass gives back the attempt it
+counted, leaves the record `awaiting-review` with a fixed `review_error` quoting
+the provider's sentence (which the status page shows as Palomar being
+temporarily out of API credits) and the usual retry backoff, and starts no
+further review in that pass. The first such refusal also records one pending
+`api-credits-exhausted` alert in `index/service-alerts.json`; later refusals
+find it there and add nothing. `palomar-review notify-operator-alerts` delivers
+pending registry-wide alerts to the maintainers' Zulip channel before the
+per-submission outbox, and `--service-only` delivers only those. The first
+review that succeeds after waiting for credit removes the alert, so the next
+outage is announced again. When the cause was outside
 the submission, such as the model provider's account running out of credit, an
 operator who has fixed the cause sends it back with `palomar-review
 requeue-review`. `--submission ID` selects one `review-failed` record whatever
