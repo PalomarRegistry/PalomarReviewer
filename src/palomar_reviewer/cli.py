@@ -3357,7 +3357,9 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
             raise ReviewerError("preflight failure artifact names a verification phase")
         repair_draft = validated.get("repair_draft")
         if mode == "full":
-            resource_failure = resource_failover.report_evidence(failure_report, run_data["databaseId"])
+            resource_failure = resource_failover.report_evidence(
+                failure_report, run_data["databaseId"], state
+            )
             if (resource_failure is None and phase == "verification"
                     and len(diagnostics) == 1
                     and diagnostics[0]["owner"] == "palomar"
@@ -3436,6 +3438,9 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
         for diagnostic in diagnostics:
             diagnostic["retryable"] = False
             diagnostic["next_action"] = (
+                "The operator-launched AWS attempt also reached a resource limit. Contact Kim "
+                "Morrison (@kim-em on GitHub) with the workflow URL for help."
+                if resource_failure["profile"] in resource_failover.OPERATOR_PROFILES else
                 "The larger-runner attempt also reached a resource limit. Contact Kim Morrison "
                 "(@kim-em on GitHub) with the workflow URL for help. "
                 "Automatic escalation stops after one retry."
