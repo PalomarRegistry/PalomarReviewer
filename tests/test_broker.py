@@ -335,6 +335,71 @@ class ForwardingTests(unittest.TestCase):
         self.assertEqual(json.loads(upstream.requests[0]["body"]), {**sent, "prompt_cache_key": key})
         self.assertEqual(ledger.summary()["refusals"], {"unforwardable request body": 1})
 
+    def test_a_cache_key_makes_what_codex_invents_per_process_the_same(self):
+        key = "palomar-0123456789abcdef"
+
+        def sent(session, ids):
+            body = {
+                "model": MODEL,
+                "stream": True,
+                "store": False,
+                "client_metadata": {"session_id": session, "installation_id": session},
+                "input": [
+                    {"type": "additional_tools", "id": f"at_{ids[0]}", "tools": []},
+                    {"type": "message", "id": f"msg_{ids[1]}", "role": "user", "content": "a"},
+                    {"type": "message", "id": f"msg_{ids[2]}", "role": "user", "content": "a"},
+                    {"type": "reasoning", "id": "rs_68ab0123", "encrypted_content": "e"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "o"},
+                ],
+            }
+            headers = {
+                "session-id": session,
+                "thread-id": session,
+                "x-client-request-id": session,
+                "x-codex-window-id": f"{session}:2",
+                "x-codex-turn-metadata": json.dumps({"session_id": session}),
+                "x-codex-turn-state": "sticky-from-the-provider",
+            }
+            return body, headers
+
+        first = ("01a2385f-b41e-7cc1-a165-d2f7877506fd", "01a2385f-b41e-7cc1-a165-d34eca4be49d",
+                 "01a2385f-b41e-7cc1-a165-d34eca4be49e")
+        second = ("01a2385f-ca6d-7931-9352-8bf3ed1f15b9", "01a2385f-ca6d-7931-9352-8c4729c8ced9",
+                  "01a2385f-ca6d-7931-9352-8c4729c8ceda")
+        with FakeUpstream() as upstream:
+            policy = broker.BrokerPolicy(
+                model=MODEL, upstream_origin=upstream.origin, prompt_cache_key=key
+            )
+            with running_broker(policy) as (base, _ledger, _server):
+                for session, ids in (
+                    ("01a2385f-b403-78d2-b724-6f02a7f5a249", first),
+                    ("01a2385f-ca62-7f52-900e-1a222e0b6997", second),
+                ):
+                    body, headers = sent(session, ids)
+                    self.assertEqual(request(base, body=body, headers=headers)[0], 200)
+        one, two = upstream.requests
+        self.assertEqual(one["body"], two["body"])
+        received = json.loads(one["body"])
+        self.assertNotIn("client_metadata", received)
+        ids = [item.get("id") for item in received["input"]]
+        self.assertRegex(ids[0], r"\Aat_[0-9a-f]{8}-[0-9a-f]{4}-7")
+        self.assertRegex(ids[1], r"\Amsg_[0-9a-f]{8}-[0-9a-f]{4}-7")
+        self.assertNotIn(ids[0].removeprefix("at_"), first + second)
+        # Identical items at different positions keep different ids.
+        self.assertNotEqual(ids[1], ids[2])
+        # What the provider assigned, and the call pairing, are left alone.
+        self.assertEqual(ids[3], "rs_68ab0123")
+        self.assertEqual(received["input"][4]["call_id"], "call_1")
+        for name in ("session-id", "thread-id", "x-client-request-id", "x-codex-window-id"):
+            self.assertEqual(one["headers"][name], two["headers"][name])
+        session = broker.derived_uuid("session", key)
+        self.assertEqual(one["headers"]["session-id"], session)
+        self.assertEqual(one["headers"]["x-codex-window-id"], f"{session}:2")
+        self.assertNotIn("x-codex-turn-metadata", one["headers"])
+        self.assertEqual(one["headers"]["x-codex-turn-state"], "sticky-from-the-provider")
+        # A different cache key is a different session.
+        self.assertNotEqual(broker.derived_uuid("session", key + "x"), session)
+
     def test_without_a_cache_key_the_clients_bytes_are_forwarded(self):
         with FakeUpstream() as upstream:
             policy = broker.BrokerPolicy(model=MODEL, upstream_origin=upstream.origin)
@@ -1577,8 +1642,9 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
                     )
 
         self.assertGreaterEqual(len(upstream.requests), 3)
+        # Two Codex processes, one session as the provider sees it.
         sessions = {seen["headers"]["session-id"] for seen in upstream.requests}
-        self.assertEqual(len(sessions), 2)
+        self.assertEqual(sessions, {broker.derived_uuid("session", key)})
         for seen in upstream.requests:
             self.assertEqual(json.loads(seen["body"])["prompt_cache_key"], key)
 
@@ -1609,19 +1675,27 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
             ),
         }
         policy = "# Binding review policy\n\nShared by every pass.\n" * 50
-        answer = {}
+        answer = {"turns": 0}
 
         def respond(handler):
-            message = {"type": "output_text", "text": json.dumps(answer["result"])}
+            # One tool round trip per pass, so each pass sends two requests.
+            answer["turns"] += 1
+            if answer["turns"] % 2:
+                item = {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "input": "text('the tool ran')",
+                    "call_id": "call_1",
+                }
+            else:
+                message = {"type": "output_text", "text": json.dumps(answer["result"])}
+                item = {"type": "message", "role": "assistant", "content": [message]}
             send_stream(
                 handler,
                 sse(
                     [
                         {"type": "response.created", "response": {"id": "resp"}},
-                        {
-                            "type": "response.output_item.done",
-                            "item": {"type": "message", "role": "assistant", "content": [message]},
-                        },
+                        {"type": "response.output_item.done", "item": item},
                         {"type": "response.completed", "response": {"id": "resp", "usage": USAGE}},
                     ]
                 ),
@@ -1656,19 +1730,33 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
                     )
                     self.assertEqual(returned, result)
 
-        self.assertEqual(len(upstream.requests), 2)
-        first, second = (json.loads(seen["body"]) for seen in upstream.requests)
+        self.assertEqual(len(upstream.requests), 4)
+        bodies = [seen["body"] for seen in upstream.requests]
+        first, second = json.loads(bodies[0]), json.loads(bodies[2])
         self.assertNotIn("format", first["text"])
-
-        def prefix(body):
-            # Everything but the input, and the input up to the pass's prompt.
-            # Item ids and `client_metadata` name the session and turn, as they
-            # do for two runs of one identical prompt, which the provider caches.
-            fields = {k: v for k, v in body.items() if k not in {"input", "client_metadata"}}
-            items = [{k: v for k, v in item.items() if k != "id"} for item in body["input"]]
-            return json.dumps([fields, items[:-1]], sort_keys=True, separators=(",", ":"))
-
-        self.assertEqual(prefix(first), prefix(second))
+        self.assertNotIn("client_metadata", first)
+        # As the provider receives them, the first requests of the two passes
+        # are the same bytes up to where the pass's own task begins, and the
+        # same after its prompt: nothing a Codex process invents for itself is
+        # left in between.
+        task = b"# Binding policy prompt for this pass"
+        at = bodies[0].index(task)
+        self.assertEqual(at, bodies[2].index(task))
+        self.assertEqual(bodies[0][:at], bodies[2][:at])
+        self.assertGreater(at, len(policy))
+        self.assertEqual(
+            {k: v for k, v in first.items() if k != "input"},
+            {k: v for k, v in second.items() if k != "input"},
+        )
+        headers = [seen["headers"] for seen in upstream.requests]
+        for name in ("session-id", "thread-id", "x-client-request-id", "x-codex-window-id"):
+            self.assertEqual(len({header[name] for header in headers}), 1, name)
+        self.assertFalse(any("x-codex-turn-metadata" in header for header in headers))
+        # Within a pass the later request repeats the earlier one's items,
+        # ids and all, so its own prefix is unchanged too.
+        for earlier, later in ((0, 1), (2, 3)):
+            items = json.loads(bodies[earlier])["input"]
+            self.assertEqual(json.loads(bodies[later])["input"][: len(items)], items)
         prompts = [body["input"][-1]["content"][0]["text"] for body in (first, second)]
         self.assertEqual([body["input"][-1]["role"] for body in (first, second)], ["user"] * 2)
         self.assertTrue(all(prompt.startswith(policy) for prompt in prompts))
