@@ -1308,3 +1308,201 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def chatgpt_login(directory: Path, *, expires_in: float = 24 * 3600, **overrides: Any) -> Path:
+    """A Codex ChatGPT login file holding canary tokens, as Codex writes one."""
+    import base64
+
+    def segment(value: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    token = ".".join(
+        (segment({"alg": "none"}), segment({"exp": time.time() + expires_in}), CHATGPT_CANARY)
+    )
+    document = {
+        "OPENAI_API_KEY": None,
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": token,
+            "account_id": CHATGPT_ACCOUNT,
+            "id_token": "id-token-canary",
+            "refresh_token": CHATGPT_REFRESH_CANARY,
+        },
+        **overrides,
+    }
+    path = directory / "auth.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+CHATGPT_CANARY = "chatgpt-access-token-canary"
+CHATGPT_REFRESH_CANARY = "chatgpt-refresh-token-canary"
+CHATGPT_ACCOUNT = "account-id-canary"
+
+
+class ChatGPTUpstreamTests(unittest.TestCase):
+    """The operator-only local route through an operator's ChatGPT Codex login."""
+
+    def test_it_is_off_unless_named_and_refused_anywhere_that_looks_like_ci(self):
+        self.assertIsNone(broker.local_chatgpt_credential({}))
+        with tempfile.TemporaryDirectory() as directory:
+            path = chatgpt_login(Path(directory))
+            found = broker.local_chatgpt_credential({broker.CHATGPT_AUTH_FILE_ENV: str(path)})
+            self.assertEqual(found.account_id, CHATGPT_ACCOUNT)
+            self.assertIn(CHATGPT_CANARY, found.access_token)
+            self.assertNotIn(CHATGPT_CANARY, repr(found))
+            for name in ("CI", "GITHUB_ACTIONS"):
+                with self.subTest(name=name):
+                    with self.assertRaises(broker.BrokerError):
+                        broker.local_chatgpt_credential(
+                            {broker.CHATGPT_AUTH_FILE_ENV: str(path), name: "true"}
+                        )
+
+    def test_only_a_chatgpt_login_with_time_left_is_used(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for label, path in (
+                ("api key login", chatgpt_login(root, auth_mode="apikey")),
+                ("expiring", chatgpt_login(root, expires_in=600)),
+                ("expired", chatgpt_login(root, expires_in=-600)),
+                ("no account", chatgpt_login(root, tokens={"access_token": "a.b.c"})),
+                ("missing", root / "absent.json"),
+            ):
+                with self.subTest(case=label):
+                    with self.assertRaises(broker.BrokerError) as caught:
+                        broker.local_chatgpt_credential({broker.CHATGPT_AUTH_FILE_ENV: str(path)})
+                    self.assertNotIn(CHATGPT_CANARY, str(caught.exception))
+                    self.assertNotIn(CHATGPT_REFRESH_CANARY, str(caught.exception))
+
+    def test_the_chatgpt_upstream_is_the_codex_backend_or_loopback_only(self):
+        self.assertEqual(
+            broker.upstream_origin("https://chatgpt.com", upstream="chatgpt"),
+            (True, "chatgpt.com", 443),
+        )
+        self.assertEqual(
+            broker.configured_upstream_origin({}, upstream="chatgpt"), broker.CHATGPT_UPSTREAM_ORIGIN
+        )
+        with self.assertRaises(broker.BrokerError):
+            broker.upstream_origin("https://api.openai.com", upstream="chatgpt")
+        # And the production upstream never goes to ChatGPT.
+        with self.assertRaises(broker.BrokerError):
+            broker.upstream_origin("https://chatgpt.com")
+        with self.assertRaises(broker.BrokerError):
+            broker.BrokerPolicy(model=MODEL, upstream="elsewhere")
+
+    def test_the_token_and_account_are_injected_on_the_way_out(self):
+        with FakeUpstream() as upstream:
+            policy = broker.BrokerPolicy(
+                model=MODEL, upstream="chatgpt", upstream_origin=upstream.origin
+            )
+            server, ledger = broker.build_server(
+                policy=policy,
+                capability=CAPABILITY,
+                upstream_key=CHATGPT_CANARY,
+                upstream_account_id=CHATGPT_ACCOUNT,
+            )
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                status, headers, _body = request(
+                    f"http://127.0.0.1:{server.server_address[1]}",
+                    headers={broker.CHATGPT_ACCOUNT_HEADER: "smuggled-account"},
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join(timeout=10)
+        self.assertEqual(status, 200)
+        forwarded = upstream.requests[0]
+        self.assertEqual(forwarded["path"], broker.CHATGPT_RESPONSES_PATH)
+        self.assertEqual(forwarded["headers"]["authorization"], f"Bearer {CHATGPT_CANARY}")
+        self.assertEqual(forwarded["headers"][broker.CHATGPT_ACCOUNT_HEADER], CHATGPT_ACCOUNT)
+        self.assertNotIn(CHATGPT_CANARY, json.dumps(headers))
+        self.assertEqual(ledger.summary()["upstream"], "chatgpt-codex-backend")
+
+    def test_the_api_upstream_is_unchanged(self):
+        with FakeUpstream() as upstream:
+            policy = broker.BrokerPolicy(model=MODEL, upstream_origin=upstream.origin)
+            with running_broker(policy) as (base, ledger, _server):
+                request(base, headers={broker.CHATGPT_ACCOUNT_HEADER: "smuggled-account"})
+        forwarded = upstream.requests[0]
+        self.assertEqual(forwarded["path"], broker.RESPONSES_PATH)
+        self.assertNotIn(broker.CHATGPT_ACCOUNT_HEADER, forwarded["headers"])
+        self.assertNotIn("upstream", ledger.summary())
+
+    def test_a_chatgpt_broker_needs_the_account(self):
+        policy = broker.BrokerPolicy(
+            model=MODEL, upstream="chatgpt", upstream_origin="http://127.0.0.1:9"
+        )
+        with self.assertRaises(broker.BrokerError):
+            broker.build_server(policy=policy, capability=CAPABILITY, upstream_key=CHATGPT_CANARY)
+
+    def test_the_engine_refuses_both_credentials_at_once(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            engine, "require_pinned_codex"
+        ), mock.patch.dict(
+            os.environ,
+            {
+                broker.UPSTREAM_KEY_ENV: UPSTREAM_CANARY,
+                broker.CHATGPT_AUTH_FILE_ENV: str(chatgpt_login(Path(directory))),
+            },
+        ):
+            os.environ.pop("CI", None)
+            os.environ.pop("GITHUB_ACTIONS", None)
+            with self.assertRaisesRegex(engine.EngineError, "not both"):
+                engine._run_brokered_codex(
+                    "prompt",
+                    model=MODEL,
+                    reasoning_effort=None,
+                    cwd=Path(directory),
+                    engine_output=Path(directory) / "out",
+                    schema_name="schema.json",
+                    output_name="message.txt",
+                )
+
+
+class ChatGPTCodexIntegrationTests(UsesCapabilities, unittest.TestCase):
+    """Pinned Codex in the real namespace, through a ChatGPT-mode broker."""
+
+    def test_a_whole_codex_pass_reaches_the_chatgpt_route_with_the_login_outside(self):
+        self.require("sandbox", "codex")
+        state = {"turns": 0}
+        integration = CodexIntegrationTests()
+        with (
+            FakeUpstream(integration.responses(state)) as upstream,
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("a submitted repository\n", encoding="utf-8")
+            subprocess.run(["git", "init", "--quiet"], cwd=source, check=True)
+            login = chatgpt_login(root)
+            environment = {
+                broker.CHATGPT_AUTH_FILE_ENV: str(login),
+                broker.UPSTREAM_ORIGIN_ENV: upstream.origin,
+            }
+            with mock.patch.dict(os.environ, environment):
+                for name in ("CI", "GITHUB_ACTIONS", broker.UPSTREAM_KEY_ENV, "OPENAI_API_KEY"):
+                    os.environ.pop(name, None)
+                result, usage = engine.execute(
+                    "Return the review result as JSON.",
+                    engine="codex",
+                    command=None,
+                    model=MODEL,
+                    cwd=source,
+                    schema=CodexIntegrationTests.SCHEMA,
+                    raw_path=root / "raw" / "metadata.txt",
+                    reasoning_effort="high",
+                )
+            events = (root / "raw" / "metadata.events.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(result, CodexIntegrationTests.RESULT)
+        self.assertEqual(usage["broker"]["upstream"], "chatgpt-codex-backend")
+        for seen in upstream.requests:
+            self.assertEqual(seen["path"], broker.CHATGPT_RESPONSES_PATH)
+            self.assertIn(CHATGPT_CANARY, seen["headers"]["authorization"])
+            self.assertEqual(seen["headers"][broker.CHATGPT_ACCOUNT_HEADER], CHATGPT_ACCOUNT)
+            self.assertNotIn(CHATGPT_REFRESH_CANARY, json.dumps(seen["headers"]))
+            self.assertNotIn(CHATGPT_REFRESH_CANARY.encode(), seen["body"])
+        self.assertNotIn(CHATGPT_CANARY, events)

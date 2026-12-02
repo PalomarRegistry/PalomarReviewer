@@ -847,6 +847,36 @@ production engine. The output credential check remains as a backstop for the
 cases the broker does not cover, and it catches a key copied out in plain text
 rather than one that is encoded or sent another way.
 
+### Local operator route through a ChatGPT plan
+
+For working through a backlog by hand when the Palomar API project cannot be
+used, an operator can point the same broker at the ChatGPT Codex backend that
+Codex itself uses when signed in with ChatGPT, billed to the operator's own
+plan. This is not a production path. It is off unless
+`PALOMAR_LOCAL_CHATGPT_AUTH_FILE` names a Codex ChatGPT login file
+(`~/.codex/auth.json`), and it refuses wherever `CI` or `GITHUB_ACTIONS` is set,
+or when `PALOMAR_OPENAI_UPSTREAM_KEY` is set as well:
+
+```bash
+PALOMAR_LOCAL_CHATGPT_AUTH_FILE=~/.codex/auth.json \
+  palomar-review run --submission a1b2c3d4e5f6 --engine codex --model gpt-6-sol \
+  --reasoning-effort medium
+```
+
+The boundary is unchanged. Trusted reviewer code reads the login's access token
+and account id at the start of each pass and hands them to the broker child on
+its control pipe. The broker forwards to
+`https://chatgpt.com/backend-api/codex/responses` with that bearer token and
+the `ChatGPT-Account-ID` header, under the same request policy and ceilings.
+The namespace still holds only the per-pass capability and has no network
+other than the broker socket. The refresh token is never read into the broker
+and never used, so a token with less than three hours left is refused rather
+than renewed: let the operator's own Codex renew it. The broker summary in
+`spend.json` records `upstream: chatgpt-codex-backend`, and its `estimated_usd`
+is only the API list-price estimate the ceilings use; the plan was billed, not
+the API. `reviewer_models` stays `codex:gpt-6-sol`, because the engine and model
+are the same.
+
 The reviewer is told the repository, commit, authorization, update intent and
 the submitter's notes. It is deliberately not told who submitted: a review
 assesses the work, and a model that knows who sent it can be swayed by that.

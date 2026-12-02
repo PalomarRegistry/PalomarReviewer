@@ -885,15 +885,40 @@ def _run_brokered_codex(
             "it was configured for"
         )
     require_pinned_codex()
-    policy = model_broker.BrokerPolicy(
-        model=model or "",
-        reasoning_effort=reasoning_effort,
-        upstream_origin=model_broker.configured_upstream_origin(),
-    )
     upstream_key = os.environ.get(model_broker.UPSTREAM_KEY_ENV, "").strip()
+    upstream_account_id: str | None = None
+    upstream = "api"
+    try:
+        # Operator-only and refused in CI: see `broker.CHATGPT_AUTH_FILE_ENV`.
+        # Either way the credential is read here, by trusted code, and goes to
+        # the broker child on its control pipe; the namespace never holds it.
+        chatgpt = model_broker.local_chatgpt_credential()
+    except model_broker.BrokerError as error:
+        raise EngineError(f"the loopback model broker failed: {error}") from error
+    if chatgpt is not None:
+        if upstream_key:
+            raise EngineError(
+                f"set {model_broker.UPSTREAM_KEY_ENV} or {model_broker.CHATGPT_AUTH_FILE_ENV}, "
+                "not both"
+            )
+        upstream = "chatgpt"
+        upstream_key = chatgpt.access_token
+        upstream_account_id = chatgpt.account_id
+    try:
+        policy = model_broker.BrokerPolicy(
+            model=model or "",
+            reasoning_effort=reasoning_effort,
+            upstream=upstream,
+            upstream_origin=model_broker.configured_upstream_origin(upstream=upstream),
+        )
+    except model_broker.BrokerError as error:
+        raise EngineError(f"the loopback model broker failed: {error}") from error
     try:
         with model_broker.started_broker(
-            policy=policy, upstream_key=upstream_key
+            policy=policy,
+            upstream_key=upstream_key,
+            # Only the operator-only ChatGPT route names an account.
+            **({"upstream_account_id": upstream_account_id} if upstream_account_id else {}),
         ) as broker, UnixSocketRelay(urllib.parse.urlsplit(broker.base_url).port or 0) as relay:
             argv = codex_arguments(
                 schema_name=schema_name,

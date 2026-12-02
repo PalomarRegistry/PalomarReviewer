@@ -61,6 +61,7 @@ credential is a different provider's and needs its own broker.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import http.client
 import json
@@ -97,6 +98,32 @@ UPSTREAM_ORIGIN_ENV = "PALOMAR_BROKER_UPSTREAM_ORIGIN"
 
 DEFAULT_UPSTREAM_ORIGIN = "https://api.openai.com"
 RESPONSES_PATH = "/v1/responses"
+
+# A local, operator-only alternative upstream: the ChatGPT Codex backend, billed
+# to the operator's own ChatGPT plan rather than to the Palomar API project. It
+# exists for working through a backlog by hand on an operator's machine when the
+# API project cannot be used, and it is never a production path: naming the
+# credential file is the opt-in, and anything that looks like CI refuses it.
+#
+# The trusted reviewer reads the operator's Codex login file, which Codex writes
+# for ChatGPT sign-in, and hands only its short-lived access token and account
+# id to the broker child on the same control pipe the API key uses. The
+# namespace still sees nothing but the per-pass capability. The refresh token
+# in that file is never read into the broker and never used: refreshing here
+# would rotate the operator's login out from under their own Codex.
+CHATGPT_AUTH_FILE_ENV = "PALOMAR_LOCAL_CHATGPT_AUTH_FILE"
+CHATGPT_UPSTREAM_ORIGIN = "https://chatgpt.com"
+# Where Codex itself sends `/responses` when signed in with ChatGPT
+# (`CHATGPT_CODEX_BASE_URL` in the Codex model-provider crate).
+CHATGPT_RESPONSES_PATH = "/backend-api/codex/responses"
+# The header Codex adds beside the bearer token in ChatGPT mode.
+CHATGPT_ACCOUNT_HEADER = "chatgpt-account-id"
+# Environment variables whose presence means this is an automated runner, where
+# the operator's personal login must never be used.
+CI_ENVIRONMENT_NAMES = ("CI", "GITHUB_ACTIONS")
+# A pass can run for up to two hours, and nothing here renews the token.
+CHATGPT_MIN_TOKEN_SECONDS = 3 * 60 * 60
+UPSTREAMS = ("api", "chatgpt")
 LOOPBACK_HOST = "127.0.0.1"
 
 # One Codex turn is many provider requests: every tool call comes back for
@@ -268,6 +295,9 @@ class BrokerPolicy:
     model: str
     reasoning_effort: str | None = None
     upstream_origin: str = DEFAULT_UPSTREAM_ORIGIN
+    # "api" is the production provider. "chatgpt" is the local operator-only
+    # route described at CHATGPT_AUTH_FILE_ENV.
+    upstream: str = "api"
     max_requests: int = MAX_REQUESTS
     max_total_tokens: int = MAX_TOTAL_TOKENS
     max_spend_usd: float = MAX_SPEND_USD
@@ -280,13 +310,20 @@ class BrokerPolicy:
     def __post_init__(self) -> None:
         if not self.model.strip():
             raise BrokerError("the broker enforces one model and was given none")
-        upstream_origin(self.upstream_origin)
+        if self.upstream not in UPSTREAMS:
+            raise BrokerError(f"unsupported upstream: {self.upstream}")
+        upstream_origin(self.upstream_origin, upstream=self.upstream)
+
+    @property
+    def responses_path(self) -> str:
+        return CHATGPT_RESPONSES_PATH if self.upstream == "chatgpt" else RESPONSES_PATH
 
     def as_json(self) -> dict[str, Any]:
         return {
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "upstream_origin": self.upstream_origin,
+            "upstream": self.upstream,
             "max_requests": self.max_requests,
             "max_total_tokens": self.max_total_tokens,
             "max_spend_usd": self.max_spend_usd,
@@ -305,7 +342,7 @@ class BrokerPolicy:
         return cls(**known)
 
 
-def upstream_origin(origin: str) -> tuple[bool, str, int]:
+def upstream_origin(origin: str, *, upstream: str = "api") -> tuple[bool, str, int]:
     """Split a permitted upstream origin into transport, host and port.
 
     Two shapes, and no others: the provider itself, and an http origin on the
@@ -317,7 +354,8 @@ def upstream_origin(origin: str) -> tuple[bool, str, int]:
     reason and more obviously.
     """
     text = origin.strip()
-    if text.startswith("https://") and text.rstrip("/") != DEFAULT_UPSTREAM_ORIGIN:
+    remote = CHATGPT_UPSTREAM_ORIGIN if upstream == "chatgpt" else DEFAULT_UPSTREAM_ORIGIN
+    if text.startswith("https://") and text.rstrip("/") != remote:
         raise BrokerError("the only remote upstream this broker serves is the provider")
     for scheme, secure, default_port in (("https://", True, 443), ("http://", False, 80)):
         if not text.startswith(scheme):
@@ -435,6 +473,16 @@ class Ledger:
                 "reasoning_output_tokens": self._reasoning_output_tokens,
                 "responses_without_usage": self._unpriced,
                 "estimated_usd": round(self._usd, 6),
+                **(
+                    {
+                        "upstream": "chatgpt-codex-backend",
+                        "estimated_usd_basis": (
+                            "API list prices; this pass was billed to a ChatGPT plan, not the API"
+                        ),
+                    }
+                    if self._policy.upstream == "chatgpt"
+                    else {}
+                ),
                 "limits": {
                     "max_requests": self._policy.max_requests,
                     "max_total_tokens": self._policy.max_total_tokens,
@@ -535,6 +583,7 @@ class _Handler(BaseHTTPRequestHandler):
     policy: BrokerPolicy
     capability: str
     upstream_authorization: str
+    upstream_account_id: str | None
     ledger: Ledger
     scrub: Callable[[str], str]
 
@@ -701,6 +750,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _upstream_headers(self) -> list[tuple[str, str]]:
         headers = [("authorization", self.upstream_authorization)]
+        if self.upstream_account_id:
+            headers.append((CHATGPT_ACCOUNT_HEADER, self.upstream_account_id))
         for name in FORWARDED_REQUEST_HEADERS:
             value = self.headers.get(name)
             if value is not None and len(value) <= MAX_FORWARDED_HEADER_BYTES:
@@ -708,7 +759,9 @@ class _Handler(BaseHTTPRequestHandler):
         return headers
 
     def _forward(self, body: bytes) -> bool:
-        secure, host, port = upstream_origin(self.policy.upstream_origin)
+        secure, host, port = upstream_origin(
+            self.policy.upstream_origin, upstream=self.policy.upstream
+        )
         connection: http.client.HTTPConnection | None = None
         # One `finally` around the whole exchange, including the paths that
         # fail before there is a response: a provider that stops answering
@@ -729,7 +782,9 @@ class _Handler(BaseHTTPRequestHandler):
                     )
                 connection.connect()
                 connection.sock.settimeout(self.policy.read_seconds)
-                connection.putrequest("POST", RESPONSES_PATH, skip_host=True, skip_accept_encoding=True)
+                connection.putrequest(
+                    "POST", self.policy.responses_path, skip_host=True, skip_accept_encoding=True
+                )
                 connection.putheader("host", host if port in (80, 443) else f"{host}:{port}")
                 for name, value in self._upstream_headers():
                     connection.putheader(name, value)
@@ -748,6 +803,10 @@ class _Handler(BaseHTTPRequestHandler):
             if 300 <= response.status < 400:
                 self._refuse(502, "the model provider redirected", "upstream redirect")
                 return False
+            if response.status != 200 and self.policy.upstream == "chatgpt":
+                # The operator running this by hand needs to see a plan usage
+                # limit (429) as such. The status alone is no credential.
+                self._note(f"upstream answered HTTP {response.status}")
             return self._stream(response)
         finally:
             if connection is not None:
@@ -832,6 +891,7 @@ def build_server(
     policy: BrokerPolicy,
     capability: str,
     upstream_key: str,
+    upstream_account_id: str | None = None,
     host: str = LOOPBACK_HOST,
     listen_socket: socket.socket | None = None,
 ) -> tuple[ThreadingHTTPServer, Ledger]:
@@ -840,6 +900,10 @@ def build_server(
         raise BrokerError(f"the broker binds {LOOPBACK_HOST} only, not {host}")
     if not capability.strip() or not upstream_key.strip():
         raise BrokerError("the broker needs both a job capability and an upstream key")
+    if policy.upstream == "chatgpt" and not (upstream_account_id or "").strip():
+        raise BrokerError("the ChatGPT upstream needs the account id Codex sends with its token")
+    if policy.upstream != "chatgpt":
+        upstream_account_id = None
     ledger = Ledger(policy)
     secrets_to_scrub = (upstream_key, capability)
 
@@ -855,6 +919,7 @@ def build_server(
             "policy": policy,
             "capability": capability,
             "upstream_authorization": f"Bearer {upstream_key}",
+            "upstream_account_id": upstream_account_id,
             "ledger": ledger,
             "scrub": staticmethod(scrub),
         },
@@ -889,6 +954,8 @@ def serve(stdin: Any, stdout: Any, stderr: Any) -> int:
         policy = BrokerPolicy.from_json(config.get("policy"))
         capability = str(config["capability"])
         upstream_key = str(config["upstream_key"])
+        account = config.get("upstream_account_id")
+        upstream_account_id = None if account is None else str(account)
         # The parent bound and listened before this process existed, and holds
         # its own reference for the whole pass. Adopting that socket is what
         # keeps the port from becoming available to anything else the moment
@@ -899,6 +966,7 @@ def serve(stdin: Any, stdout: Any, stderr: Any) -> int:
             policy=policy,
             capability=capability,
             upstream_key=upstream_key,
+            upstream_account_id=upstream_account_id,
             listen_socket=listening,
         )
     except (
@@ -934,13 +1002,20 @@ def serve(stdin: Any, stdout: Any, stderr: Any) -> int:
 class BrokerProcess:
     """The trusted-side handle: a child holding the key, and where to reach it."""
 
-    def __init__(self, *, policy: BrokerPolicy, upstream_key: str) -> None:
+    def __init__(
+        self,
+        *,
+        policy: BrokerPolicy,
+        upstream_key: str,
+        upstream_account_id: str | None = None,
+    ) -> None:
         if not upstream_key.strip():
             raise BrokerError(
                 f"set {UPSTREAM_KEY_ENV}: the model broker has no upstream credential"
             )
         self._policy = policy
         self._upstream_key = upstream_key
+        self._upstream_account_id = upstream_account_id
         # A fresh capability for every pass, from the system CSPRNG. It is
         # worthless once this process is gone, and worthless off the runner
         # while it is not.
@@ -1009,6 +1084,7 @@ class BrokerProcess:
                         "policy": self._policy.as_json(),
                         "capability": self.capability,
                         "upstream_key": self._upstream_key,
+                        "upstream_account_id": self._upstream_account_id,
                         "listen_fd": listener.fileno(),
                     }
                 )
@@ -1101,9 +1177,13 @@ class BrokerProcess:
 
 
 @contextlib.contextmanager
-def started_broker(*, policy: BrokerPolicy, upstream_key: str) -> Any:
+def started_broker(
+    *, policy: BrokerPolicy, upstream_key: str, upstream_account_id: str | None = None
+) -> Any:
     """A running broker for exactly one engine pass, always shut down."""
-    broker = BrokerProcess(policy=policy, upstream_key=upstream_key)
+    broker = BrokerProcess(
+        policy=policy, upstream_key=upstream_key, upstream_account_id=upstream_account_id
+    )
     broker.start()
     try:
         yield broker
@@ -1111,14 +1191,87 @@ def started_broker(*, policy: BrokerPolicy, upstream_key: str) -> Any:
         broker.close()
 
 
-def configured_upstream_origin(environment: dict[str, str] | None = None) -> str:
+def configured_upstream_origin(
+    environment: dict[str, str] | None = None, *, upstream: str = "api"
+) -> str:
     """The provider, unless trusted configuration names a permitted alternative."""
     source = os.environ if environment is None else environment
     origin = (source.get(UPSTREAM_ORIGIN_ENV) or "").strip()
     if not origin:
-        return DEFAULT_UPSTREAM_ORIGIN
-    upstream_origin(origin)
+        return CHATGPT_UPSTREAM_ORIGIN if upstream == "chatgpt" else DEFAULT_UPSTREAM_ORIGIN
+    upstream_origin(origin, upstream=upstream)
     return origin
+
+
+def _jwt_expiry(token: str) -> float | None:
+    """The `exp` claim of a JWT, read without verifying it; it is our own token."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    expiry = claims.get("exp") if isinstance(claims, dict) else None
+    return float(expiry) if isinstance(expiry, (int, float)) and not isinstance(expiry, bool) else None
+
+
+@dataclass(frozen=True)
+class ChatGPTCredential:
+    access_token: str
+    account_id: str
+
+    def __repr__(self) -> str:
+        return "ChatGPTCredential(<redacted>)"
+
+
+def local_chatgpt_credential(
+    environment: dict[str, str] | None = None, *, now: float | None = None
+) -> ChatGPTCredential | None:
+    """The operator's ChatGPT Codex login, when a local run explicitly opted in.
+
+    Returns None when `PALOMAR_LOCAL_CHATGPT_AUTH_FILE` is unset, which is every
+    production run. Refuses on anything that looks like CI, on a login that is
+    not a ChatGPT one, and on an access token too close to expiry to last a
+    pass: this never refreshes the token, because doing so would rotate the
+    refresh token the operator's own Codex depends on. No message here quotes
+    the file's contents.
+    """
+    source = os.environ if environment is None else environment
+    named = (source.get(CHATGPT_AUTH_FILE_ENV) or "").strip()
+    if not named:
+        return None
+    for name in CI_ENVIRONMENT_NAMES:
+        if (source.get(name) or "").strip().lower() not in ("", "0", "false"):
+            raise BrokerError(
+                f"{CHATGPT_AUTH_FILE_ENV} is for an operator's own machine and is refused "
+                f"where {name} is set"
+            )
+    path = Path(named).expanduser()
+    if path.is_symlink() or not path.is_file():
+        raise BrokerError(f"{CHATGPT_AUTH_FILE_ENV} does not name a regular file")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise BrokerError(f"{CHATGPT_AUTH_FILE_ENV} is not a readable Codex login file") from None
+    if not isinstance(document, dict):
+        raise BrokerError(f"{CHATGPT_AUTH_FILE_ENV} does not hold a ChatGPT Codex login")
+    tokens = document.get("tokens")
+    if document.get("auth_mode") != "chatgpt" or not isinstance(tokens, dict):
+        raise BrokerError(f"{CHATGPT_AUTH_FILE_ENV} does not hold a ChatGPT Codex login")
+    token = tokens.get("access_token")
+    account = tokens.get("account_id")
+    if not isinstance(token, str) or not token.strip() or not isinstance(account, str) or not account.strip():
+        raise BrokerError(f"{CHATGPT_AUTH_FILE_ENV} has no ChatGPT access token and account id")
+    expiry = _jwt_expiry(token)
+    current = time.time() if now is None else now
+    if expiry is None or expiry - current < CHATGPT_MIN_TOKEN_SECONDS:
+        raise BrokerError(
+            "the ChatGPT access token expires too soon for a review pass; let Codex renew "
+            "the login and run again"
+        )
+    return ChatGPTCredential(access_token=token.strip(), account_id=account.strip())
 
 
 def main() -> int:

@@ -657,6 +657,12 @@ def refuse_engine_credential(document: Any, *, context: str) -> None:
         for name in (model_broker.UPSTREAM_KEY_ENV, "OPENAI_API_KEY")
         if (value := os.environ.get(name, "").strip().encode("utf-8"))
     ]
+    try:
+        chatgpt = model_broker.local_chatgpt_credential(now=0)
+    except model_broker.BrokerError:
+        chatgpt = None
+    if chatgpt is not None:
+        keys.append(chatgpt.access_token.encode("utf-8"))
     for text in _strings_in(document):
         # The configured key is looked for with the whitespace taken out as
         # well as in the text as it stands, because a key with a newline
@@ -10688,6 +10694,13 @@ def doctor(_: argparse.Namespace) -> int:
     # reviewer that cannot review rather than one that reviews differently.
     if os.environ.get(model_broker.UPSTREAM_KEY_ENV, "").strip():
         print(f"{model_broker.UPSTREAM_KEY_ENV}: set")
+    elif os.environ.get(model_broker.CHATGPT_AUTH_FILE_ENV, "").strip():
+        try:
+            model_broker.local_chatgpt_credential()
+            print(f"{model_broker.CHATGPT_AUTH_FILE_ENV}: set (local operator run, not production)")
+        except model_broker.BrokerError as error:
+            print(f"{model_broker.CHATGPT_AUTH_FILE_ENV}: FAILED ({error})")
+            failed = True
     else:
         print(f"{model_broker.UPSTREAM_KEY_ENV}: MISSING")
         failed = True
