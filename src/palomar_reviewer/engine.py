@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import socket
@@ -187,9 +188,17 @@ def refuse_web_tools(engine: str, *, confidential: bool) -> None:
 
 
 def parse_json(text: str) -> dict[str, Any]:
-    """Require the complete stripped engine output to be one JSON object."""
+    """Require the complete stripped engine output to be one JSON object.
+
+    One code fence around the whole of it is allowed, since a model that is not
+    held to a structured-output schema sometimes adds one; prose is not.
+    """
+    text = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", text, re.DOTALL)
+    if fenced:
+        text = fenced.group(1)
     try:
-        result = json.loads(text.strip())
+        result = json.loads(text)
     except json.JSONDecodeError:
         raise EngineError("review engine did not return a JSON object") from None
     if not isinstance(result, dict):
@@ -277,7 +286,7 @@ def require_pinned_codex() -> None:
 
 def codex_arguments(
     *,
-    schema_name: str,
+    schema_name: str | None,
     output_name: str,
     model: str,
     reasoning_effort: str | None,
@@ -312,8 +321,7 @@ def codex_arguments(
         # Events on stdout, so the available turn aggregate is retained from
         # the engine rather than estimated.
         "--json",
-        "--output-schema",
-        f"/output/{schema_name}",
+        *(["--output-schema", f"/output/{schema_name}"] if schema_name else []),
         "--output-last-message",
         f"/output/{output_name}",
         "--cd",
@@ -893,7 +901,7 @@ def _run_brokered_codex(
     reasoning_effort: str | None,
     cwd: Path,
     engine_output: Path,
-    schema_name: str,
+    schema_name: str | None,
     output_name: str,
     libraries: Path | None = None,
     prompt_cache_key: str | None = None,
@@ -993,54 +1001,25 @@ def _run_brokered_codex(
     return events, broker.summary
 
 
-SHARED_RESULT_FIELD = "result"
+def prompt_with_schema(prompt: str, schema: Mapping[str, Any]) -> str:
+    """A pass's prompt with its result schema stated at the end.
 
-# Appended to a pass's prompt when it sends the shared schema. The end of the
-# prompt is the pass's own, so this costs no shared prefix.
-SHARED_RESULT_INSTRUCTION = (
-    "\nThe output schema is shared by every review pass. Return one JSON object "
-    f"whose only field, `{SHARED_RESULT_FIELD}`, holds this pass's result exactly "
-    "as this prompt describes it.\n"
-)
-
-
-def shared_output_schema(variants: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """One output schema every pass of a review can send, byte for byte.
-
-    The provider's prompt cache treats the structured-output schema as part of
-    the prefix, so a schema that differs from pass to pass leaves each pass a
-    cold start however much else it shares. This is the same document for all
-    of them: an object whose one field holds any of the passes' own schemas,
-    each exactly as strict as before. Strict structured output needs an object
-    at the root, which is why the union is one level down rather than the
-    root. Repeated variants are kept once, in first-seen order.
-
-    It only shapes what the model may return. A pass's own schema is still the
-    one its result is validated against, so output of another pass's shape is
-    refused as before.
+    The provider's prompt cache keys on the request's structured-output schema
+    as well as the prompt, and reads it ahead of the prompt, so a schema that
+    differs from pass to pass leaves each pass a cold start however much of the
+    prompt it shares. Sending one schema for all passes would mean a union the
+    model chooses a member of, and it can choose another pass's. So a pass that
+    is to share its prefix sends no structured-output schema at all: its own
+    schema is written here, at the end, which is the pass's own part of the
+    prompt anyway, and the result is validated against it afterwards.
     """
-    unique: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for variant in variants:
-        text = json.dumps(variant, sort_keys=True, separators=(",", ":"))
-        if text not in seen:
-            seen.add(text)
-            unique.append(json.loads(text))
-    if not unique:
-        raise EngineError("a shared output schema needs at least one pass schema")
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "required": [SHARED_RESULT_FIELD],
-        "properties": {SHARED_RESULT_FIELD: {"anyOf": unique}},
-    }
-
-
-def _shared_variants(output_schema: Mapping[str, Any]) -> list[Any]:
-    try:
-        return list(output_schema["properties"][SHARED_RESULT_FIELD]["anyOf"])
-    except (KeyError, TypeError):
-        raise EngineError("the shared output schema is not one shared_output_schema built") from None
+    return (
+        f"{prompt}\n# Required result\n\n"
+        "Return one bare JSON object, without a code fence or surrounding prose, "
+        "that validates against this JSON Schema. Every property it lists is "
+        "required and no other property is allowed.\n\n"
+        f"{json.dumps(schema, indent=1)}\n"
+    )
 
 
 def _execute(
@@ -1056,22 +1035,18 @@ def _execute(
     allow_network: bool = False,
     libraries: Path | None = None,
     prompt_cache_key: str | None = None,
-    output_schema: dict[str, Any] | None = None,
+    schema_in_prompt: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Implement one engine pass behind the public operational-error boundary.
 
-    `output_schema`, from `shared_output_schema`, is what the Codex engine is
-    asked to return instead of `schema` itself, so that every pass sends the
-    same one. It must contain `schema` among its variants. The result is taken
-    out of its envelope and validated against `schema`, the pass's own. Other
-    engines are given `schema` as before.
+    With `schema_in_prompt`, the Codex engine is given `schema` at the end of
+    the prompt (`prompt_with_schema`) instead of as its structured-output
+    schema, so that passes with different schemas send one request prefix.
+    The result is validated against `schema` either way. Other engines are
+    given `schema` as before.
     """
     validate_config(engine, command)
-    shared = engine == "codex" and output_schema is not None
-    if shared:
-        canonical = json.loads(json.dumps(schema, sort_keys=True))
-        if canonical not in _shared_variants(output_schema or {}):
-            raise EngineError("the shared output schema does not include this pass's schema")
+    in_prompt = engine == "codex" and schema_in_prompt
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_path.is_symlink() or (raw_path.exists() and not raw_path.is_file()):
         raise EngineError("review raw-output path is not a regular file")
@@ -1085,14 +1060,14 @@ def _execute(
     if engine == "codex":
         schema_path = engine_output / "schema.json"
         output_path = engine_output / "message.txt"
-        _write_json(schema_path, output_schema if shared else schema)
+        _write_json(schema_path, schema)
         events, broker_summary = _run_brokered_codex(
-            prompt + SHARED_RESULT_INSTRUCTION if shared else prompt,
+            prompt_with_schema(prompt, schema) if in_prompt else prompt,
             model=model,
             reasoning_effort=reasoning_effort,
             cwd=cwd,
             engine_output=engine_output,
-            schema_name=schema_path.name,
+            schema_name=None if in_prompt else schema_path.name,
             output_name=output_path.name,
             libraries=libraries,
             prompt_cache_key=prompt_cache_key,
@@ -1137,10 +1112,6 @@ def _execute(
         raise EngineError("review raw-output path became symbolic")
     raw_path.write_text(text, encoding="utf-8")
     result = parse_json(text)
-    if shared:
-        if set(result) != {SHARED_RESULT_FIELD} or not isinstance(result[SHARED_RESULT_FIELD], dict):
-            raise EngineError("review engine did not return the shared result envelope")
-        result = result[SHARED_RESULT_FIELD]
     try:
         jsonschema.validate(result, schema)
     except jsonschema.ValidationError as error:
@@ -1166,7 +1137,7 @@ def execute(
     allow_network: bool = False,
     libraries: Path | None = None,
     prompt_cache_key: str | None = None,
-    output_schema: dict[str, Any] | None = None,
+    schema_in_prompt: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one engine pass, exposing expected operational failures as EngineError."""
     try:
@@ -1182,7 +1153,7 @@ def execute(
             allow_network=allow_network,
             libraries=libraries,
             prompt_cache_key=prompt_cache_key,
-            output_schema=output_schema,
+            schema_in_prompt=schema_in_prompt,
         )
     except (OSError, UnicodeError) as error:
         raise EngineError(f"review engine I/O failed: {error}") from error

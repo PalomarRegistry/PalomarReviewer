@@ -493,42 +493,23 @@ class EngineExecutionTests(unittest.TestCase):
                 )
         self.assertEqual(seen["policy"].prompt_cache_key, "palomar-key")
 
-    def test_every_pass_sends_one_shared_output_schema(self):
+    def test_a_pass_can_carry_its_schema_in_the_prompt_instead(self):
         metadata = {
             "type": "object",
             "additionalProperties": False,
             "required": ["step"],
             "properties": {"step": {"type": "string", "enum": ["metadata"]}},
         }
-        synthesis = {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["verdict"],
-            "properties": {"verdict": {"type": "string"}},
-        }
-        shared = engine.shared_output_schema([metadata, synthesis, dict(metadata)])
-        self.assertEqual(shared["required"], [engine.SHARED_RESULT_FIELD])
-        self.assertFalse(shared["additionalProperties"])
-        self.assertEqual(shared["properties"]["result"]["anyOf"], [metadata, synthesis])
-        self.assertEqual(
-            json.dumps(shared, sort_keys=True),
-            json.dumps(
-                engine.shared_output_schema([dict(reversed(metadata.items())), synthesis]),
-                sort_keys=True,
-            ),
-        )
-        with self.assertRaisesRegex(engine.EngineError, "at least one"):
-            engine.shared_output_schema([])
 
-        prompts = []
-
-        def run(schema, message):
+        def run(message, *, schema_in_prompt=True):
+            seen = {}
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 raw = root / "raw" / "step.txt"
 
                 def completed(argv, **kwargs):
-                    prompts.append(kwargs["input_text"])
+                    seen["argv"] = argv
+                    seen["prompt"] = kwargs["input_text"]
                     output = raw.parent / ".step.txt.engine-output"
                     (output / "message.txt").write_text(message, encoding="utf-8")
                     return SimpleNamespace(stdout="")
@@ -548,49 +529,34 @@ class EngineExecutionTests(unittest.TestCase):
                         command=None,
                         model="gpt-test",
                         cwd=root,
-                        schema=schema,
+                        schema=metadata,
                         raw_path=raw,
-                        output_schema=shared,
+                        schema_in_prompt=schema_in_prompt,
                     )
-                sent = json.loads(
-                    (raw.parent / ".step.txt.engine-output" / "schema.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
-                return result, sent
+            return result, seen
 
-        result, sent = run(metadata, '{"result":{"step":"metadata"}}')
-        self.assertTrue(prompts[-1].endswith(engine.SHARED_RESULT_INSTRUCTION))
+        result, seen = run('{"step":"metadata"}')
         self.assertEqual(result, {"step": "metadata"})
-        self.assertEqual(sent, shared)
-        self.assertEqual(run(synthesis, '{"result":{"verdict":"pass"}}')[1], sent)
-        # Output another pass's schema accepts is still refused for this pass.
-        with self.assertRaisesRegex(engine.EngineError, "schema"):
-            run(metadata, '{"result":{"verdict":"pass"}}')
-        for message in (
-            '{"step":"metadata"}',
-            '{"result":{"step":"metadata"},"extra":1}',
-            '{"result":["metadata"]}',
-        ):
+        self.assertNotIn("--output-schema", seen["argv"])
+        self.assertEqual(seen["prompt"], engine.prompt_with_schema("review this", metadata))
+        self.assertTrue(seen["prompt"].startswith("review this\n"))
+        self.assertIn(json.dumps(metadata, indent=1), seen["prompt"])
+        # One fence around the whole answer is tolerated; prose is not.
+        self.assertEqual(run('```json\n{"step":"metadata"}\n```')[0], {"step": "metadata"})
+        for message in ('Here it is: {"step":"metadata"}', '{"step":"metadata"} done'):
             with self.subTest(message=message):
-                with self.assertRaisesRegex(engine.EngineError, "shared result envelope"):
-                    run(metadata, message)
-        with self.assertRaisesRegex(engine.EngineError, "does not include this pass"):
-            run({"type": "object"}, '{"result":{}}')
-        with self.assertRaisesRegex(engine.EngineError, "not one shared_output_schema"):
-            with tempfile.TemporaryDirectory() as directory, fake_broker():
-                engine.execute(
-                    "review this",
-                    engine="codex",
-                    command=None,
-                    model="gpt-test",
-                    cwd=Path(directory),
-                    schema=metadata,
-                    raw_path=Path(directory) / "raw" / "step.txt",
-                    output_schema=metadata,
-                )
+                with self.assertRaisesRegex(engine.EngineError, "did not return a JSON object"):
+                    run(message)
+        # With no structured output to hold it, the pass's schema still decides.
+        for message in ('{"step":"synthesis"}', '{"step":"metadata","extra":1}', "{}"):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(engine.EngineError, "schema"):
+                    run(message)
+        _result, seen = run('{"step":"metadata"}', schema_in_prompt=False)
+        self.assertIn("--output-schema", seen["argv"])
+        self.assertEqual(seen["prompt"], "review this")
 
-    def test_a_custom_command_ignores_the_shared_output_schema(self):
+    def test_a_custom_command_is_not_given_the_schema_in_its_prompt(self):
         schema = {"type": "object", "required": ["step"], "properties": {"step": {}}}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -602,7 +568,7 @@ class EngineExecutionTests(unittest.TestCase):
                 ),
                 mock.patch.object(
                     engine, "_run", return_value=SimpleNamespace(stdout='{"step":"x"}')
-                ),
+                ) as runner,
             ):
                 result, _usage = engine.execute(
                     "review this",
@@ -612,9 +578,10 @@ class EngineExecutionTests(unittest.TestCase):
                     cwd=root,
                     schema=schema,
                     raw_path=root / "raw" / "step.txt",
-                    output_schema=engine.shared_output_schema([schema]),
+                    schema_in_prompt=True,
                 )
         self.assertEqual(result, {"step": "x"})
+        self.assertEqual(runner.call_args.kwargs["input_text"], "review this")
 
     def test_a_pass_whose_broker_left_no_account_is_refused(self):
         turn = {
