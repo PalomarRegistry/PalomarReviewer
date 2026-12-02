@@ -493,6 +493,129 @@ class EngineExecutionTests(unittest.TestCase):
                 )
         self.assertEqual(seen["policy"].prompt_cache_key, "palomar-key")
 
+    def test_every_pass_sends_one_shared_output_schema(self):
+        metadata = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["step"],
+            "properties": {"step": {"type": "string", "enum": ["metadata"]}},
+        }
+        synthesis = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["verdict"],
+            "properties": {"verdict": {"type": "string"}},
+        }
+        shared = engine.shared_output_schema([metadata, synthesis, dict(metadata)])
+        self.assertEqual(shared["required"], [engine.SHARED_RESULT_FIELD])
+        self.assertFalse(shared["additionalProperties"])
+        self.assertEqual(shared["properties"]["result"]["anyOf"], [metadata, synthesis])
+        self.assertEqual(
+            json.dumps(shared, sort_keys=True),
+            json.dumps(
+                engine.shared_output_schema([dict(reversed(metadata.items())), synthesis]),
+                sort_keys=True,
+            ),
+        )
+        with self.assertRaisesRegex(engine.EngineError, "at least one"):
+            engine.shared_output_schema([])
+
+        prompts = []
+
+        def run(schema, message):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "raw" / "step.txt"
+
+                def completed(argv, **kwargs):
+                    prompts.append(kwargs["input_text"])
+                    output = raw.parent / ".step.txt.engine-output"
+                    (output / "message.txt").write_text(message, encoding="utf-8")
+                    return SimpleNamespace(stdout="")
+
+                with (
+                    mock.patch.object(
+                        engine,
+                        "isolated_command",
+                        side_effect=lambda _engine, argv, **_kwargs: argv,
+                    ),
+                    mock.patch.object(engine, "_run", side_effect=completed),
+                    fake_broker(),
+                ):
+                    result, _usage = engine.execute(
+                        "review this",
+                        engine="codex",
+                        command=None,
+                        model="gpt-test",
+                        cwd=root,
+                        schema=schema,
+                        raw_path=raw,
+                        output_schema=shared,
+                    )
+                sent = json.loads(
+                    (raw.parent / ".step.txt.engine-output" / "schema.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                return result, sent
+
+        result, sent = run(metadata, '{"result":{"step":"metadata"}}')
+        self.assertTrue(prompts[-1].endswith(engine.SHARED_RESULT_INSTRUCTION))
+        self.assertEqual(result, {"step": "metadata"})
+        self.assertEqual(sent, shared)
+        self.assertEqual(run(synthesis, '{"result":{"verdict":"pass"}}')[1], sent)
+        # Output another pass's schema accepts is still refused for this pass.
+        with self.assertRaisesRegex(engine.EngineError, "schema"):
+            run(metadata, '{"result":{"verdict":"pass"}}')
+        for message in (
+            '{"step":"metadata"}',
+            '{"result":{"step":"metadata"},"extra":1}',
+            '{"result":["metadata"]}',
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(engine.EngineError, "shared result envelope"):
+                    run(metadata, message)
+        with self.assertRaisesRegex(engine.EngineError, "does not include this pass"):
+            run({"type": "object"}, '{"result":{}}')
+        with self.assertRaisesRegex(engine.EngineError, "not one shared_output_schema"):
+            with tempfile.TemporaryDirectory() as directory, fake_broker():
+                engine.execute(
+                    "review this",
+                    engine="codex",
+                    command=None,
+                    model="gpt-test",
+                    cwd=Path(directory),
+                    schema=metadata,
+                    raw_path=Path(directory) / "raw" / "step.txt",
+                    output_schema=metadata,
+                )
+
+    def test_a_custom_command_ignores_the_shared_output_schema(self):
+        schema = {"type": "object", "required": ["step"], "properties": {"step": {}}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                mock.patch.object(
+                    engine,
+                    "isolated_command",
+                    side_effect=lambda _engine, argv, **_kwargs: argv,
+                ),
+                mock.patch.object(
+                    engine, "_run", return_value=SimpleNamespace(stdout='{"step":"x"}')
+                ),
+            ):
+                result, _usage = engine.execute(
+                    "review this",
+                    engine="command",
+                    command="reviewer",
+                    model=None,
+                    cwd=root,
+                    schema=schema,
+                    raw_path=root / "raw" / "step.txt",
+                    output_schema=engine.shared_output_schema([schema]),
+                )
+        self.assertEqual(result, {"step": "x"})
+
     def test_a_pass_whose_broker_left_no_account_is_refused(self):
         turn = {
             "input_tokens": 1,

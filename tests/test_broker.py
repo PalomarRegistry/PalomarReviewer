@@ -1582,6 +1582,98 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
         for seen in upstream.requests:
             self.assertEqual(json.loads(seen["body"])["prompt_cache_key"], key)
 
+    def test_passes_with_different_result_schemas_send_one_request_prefix(self):
+        """The provider caches the output schema with the prompt, so every pass sends one."""
+        self.require("sandbox", "codex")
+        passes = {
+            "metadata": (
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["title"],
+                    "properties": {"title": {"type": "string"}},
+                },
+                {"title": "a theorem"},
+            ),
+            "synthesis": (
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["verdict", "reasons"],
+                    "properties": {
+                        "verdict": {"type": "string", "enum": ["pass", "fail"]},
+                        "reasons": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                {"verdict": "pass", "reasons": []},
+            ),
+        }
+        shared = engine.shared_output_schema([schema for schema, _ in passes.values()])
+        policy = "# Binding review policy\n\nShared by every pass.\n" * 50
+        answer = {}
+
+        def respond(handler):
+            message = {"type": "output_text", "text": json.dumps({"result": answer["result"]})}
+            send_stream(
+                handler,
+                sse(
+                    [
+                        {"type": "response.created", "response": {"id": "resp"}},
+                        {
+                            "type": "response.output_item.done",
+                            "item": {"type": "message", "role": "assistant", "content": [message]},
+                        },
+                        {"type": "response.completed", "response": {"id": "resp", "usage": USAGE}},
+                    ]
+                ),
+            )
+
+        with FakeUpstream(respond) as upstream, tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("a submitted repository\n", encoding="utf-8")
+            subprocess.run(["git", "init", "--quiet"], cwd=source, check=True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    broker.UPSTREAM_KEY_ENV: UPSTREAM_CANARY,
+                    broker.UPSTREAM_ORIGIN_ENV: upstream.origin,
+                },
+            ):
+                for step, (schema, result) in passes.items():
+                    answer["result"] = result
+                    returned, _usage = engine.execute(
+                        f"{policy}\n# Binding policy prompt for this pass\n\nReview the {step}.",
+                        engine="codex",
+                        command=None,
+                        model=PRODUCTION_MODEL,
+                        cwd=source,
+                        schema=schema,
+                        raw_path=root / "raw" / f"{step}.txt",
+                        reasoning_effort="medium",
+                        prompt_cache_key="palomar-shared",
+                        output_schema=shared,
+                    )
+                    self.assertEqual(returned, result)
+
+        self.assertEqual(len(upstream.requests), 2)
+        first, second = (json.loads(seen["body"]) for seen in upstream.requests)
+        self.assertEqual(first["text"]["format"]["schema"], shared)
+
+        def prefix(body):
+            # Everything but the input, and the input up to the pass's prompt.
+            # Item ids and `client_metadata` name the session and turn, as they
+            # do for two runs of one identical prompt, which the provider caches.
+            fields = {k: v for k, v in body.items() if k not in {"input", "client_metadata"}}
+            items = [{k: v for k, v in item.items() if k != "id"} for item in body["input"]]
+            return json.dumps([fields, items[:-1]], sort_keys=True, separators=(",", ":"))
+
+        self.assertEqual(prefix(first), prefix(second))
+        prompts = [body["input"][-1]["content"][0]["text"] for body in (first, second)]
+        self.assertEqual([body["input"][-1]["role"] for body in (first, second)], ["user"] * 2)
+        self.assertTrue(all(prompt.startswith(policy) for prompt in prompts))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2314,6 +2314,45 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
         ]
     }
 
+    def test_every_pass_of_a_review_sends_one_strict_output_schema(self):
+        policy_checkout = self.available("policy")
+        if policy_checkout is not None:
+            rubric = json.loads((Path(policy_checkout) / "rubric.json").read_text(encoding="utf-8"))
+        else:
+            rubric = {
+                "steps": [
+                    {"id": step["id"], "score_keys": []} for step in self.LAYOUT_RUBRIC["steps"]
+                ]
+            }
+        shared = cli.shared_output_schema(rubric)
+        variants = shared["properties"]["result"]["anyOf"]
+        for step in rubric["steps"]:
+            with self.subTest(step=step["id"]):
+                self.assertIn(cli.pass_schema(step, rubric), variants)
+        # A review that skips a step still sends the same schema.
+        self.assertEqual(
+            cli.shared_output_schema({**rubric, "steps": rubric["steps"][::-1]})["properties"][
+                "result"
+            ]["anyOf"],
+            variants[::-1],
+        )
+
+        def objects(node):
+            if isinstance(node, dict):
+                if node.get("type") == "object":
+                    yield node
+                for value in node.values():
+                    yield from objects(value)
+            elif isinstance(node, list):
+                for value in node:
+                    yield from objects(value)
+
+        # OpenAI strict structured output: no open objects, every property required.
+        for node in objects(shared):
+            self.assertIs(node.get("additionalProperties"), False)
+            self.assertEqual(sorted(node.get("required", [])), sorted(node.get("properties", {})))
+        self.assertLessEqual(sum(len(node.get("properties", {})) for node in objects(shared)), 5000)
+
     def test_passes_of_one_review_share_the_longest_possible_prompt_prefix(self):
         policy_checkout = self.available("policy")
         if policy_checkout is not None:
@@ -8170,6 +8209,7 @@ class RunReviewAccountingTests(unittest.TestCase):
                 prompt_cache_key=engine_execution.prompt_cache_key(
                     policy_commit="a" * 40, model="gpt-5.6-sol"
                 ),
+                output_schema=cli.shared_output_schema(rubric),
             )
             credential_backstop.assert_called_once_with(
                 {}, context="the synthesis review pass"
@@ -8235,6 +8275,9 @@ class RunReviewAccountingTests(unittest.TestCase):
                 reasoning_effort=None,
                 libraries=None,
                 prompt_cache_key=engine_execution.prompt_cache_key(policy_commit="a" * 40, model=None),
+                output_schema=cli.shared_output_schema(
+                    {"steps": [{"id": "literature_notability", "score_keys": []}]}
+                ),
             )
 
     def test_engine_identity_failure_keeps_the_cli_error_contract(self):
