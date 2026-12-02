@@ -170,7 +170,7 @@ or source-build choice at runtime: the only acceptable local Reviewer wheel and
 downloaded dependency wheels are the bytes reviewed in the manifest and
 `uv.lock`. `npm ci` similarly verifies the exact SRI digest of both the Codex
 wrapper and the Linux x64 binary selected by the reviewed lock; lifecycle
-scripts are disabled and the installed CLI must identify itself as 0.147.0.
+scripts are disabled and the installed CLI must identify itself as 0.173.0.
 
 Regenerate a proposed promotion with exact uv 0.12.1 on x86-64 Linux:
 
@@ -813,7 +813,12 @@ one it was not told to discard for at least thirty days; a body that names a
 field twice, which two parsers could read two ways; priority processing; a
 continued or provider-stored conversation; a
 provider-hosted tool, which is how a namespace process would buy itself the web
-research the policy says these passes do not have. It forwards only the headers
+research the policy says these passes do not have. Tool definitions are checked
+wherever the request carries them: pinned Codex sends `gpt-6-sol` requests in
+the Responses Lite shape, with no `tools` field and its tools grouped into
+namespaces in an `additional_tools` input item, so every tool list in the
+input, and every namespace inside one, must hold only client-run function and
+custom tools, and `tool_choice` may only name a mode. It forwards only the headers
 pinned Codex sends, returns only the ones it reads, follows no redirect, and
 reaches no origin but the provider. It streams events through without buffering
 an answer whole, and bounds the pass by request count, cumulative tokens,
@@ -844,6 +849,18 @@ otherwise listen there and answer a retry with a review nobody's model wrote.
 And a pass refuses to start against a Codex other than the pinned release,
 because the route, headers and request shape the broker enforces were read off
 that release and are proven against it.
+
+Pinned Codex carries its own catalog entry for `gpt-6-sol`, and the runner
+keeps two of that entry's defaults and overrides three. It keeps Code Mode,
+where the model's one tool is a JavaScript `exec` that calls the shell inside
+the namespace, and Responses Lite. It turns off multi-agent v2 with
+`agents.enabled=false`, because `spawn_agent` would start more model sessions
+behind the same per-pass ceilings for work no rubric pass asks for; asks for no
+reasoning summary; and asks for medium verbosity rather than the catalog's low,
+which is the provider default reviews were written at before the catalog entry
+existed. The catalog's default service tier is priority, which the broker
+refuses; Codex sends a service tier only when configuration names one, and this
+runner names none.
 
 What this buys: a prompt injection that talks the model into reading and
 transmitting everything it can reach comes away with a capability that only a
@@ -892,6 +909,37 @@ are the same.
 The reviewer is told the repository, commit, authorization, update intent and
 the submitter's notes. It is deliberately not told who submitted: a review
 assesses the work, and a model that knows who sent it can be swayed by that.
+
+### Bumping Codex
+
+The weekly `Codex drift` workflow runs `tools/codex_drift.py` against the
+locked runtime. It fails when the pinned release has no catalog entry of its own
+for the production model (so Codex would run it on fallback metadata), when that
+entry needs a newer client, or when the newest stable release on npm is more
+than ten minor versions ahead. To move the pin:
+
+1. Choose the newest stable release (`npm view @openai/codex dist-tags.latest`)
+   and check `codex debug models --bundled` lists the production model with a
+   `minimal_client_version` no later than it.
+2. Pin it exactly in `codex-runtime/package.json`, regenerate the lock with
+   `npm install --prefix codex-runtime --ignore-scripts --no-audit --no-fund`,
+   and check the lock still closes every platform package with an SRI digest.
+3. Rederive the contract from what the new release sends, through the real
+   namespace and broker to the fake provider in `tests/test_broker.py`: where
+   tool definitions sit and which tool types appear; every request header (the
+   broker's `FORWARDED_REQUEST_HEADERS`) and every response header Codex reads
+   (`RETURNED_RESPONSE_HEADERS`); the compaction route; the `turn.completed`
+   usage fields `palomar_reviewer.usage` parses; and the catalog defaults for
+   the production model (tool mode, multi-agent version, service tier,
+   verbosity, reasoning summary) against the overrides in `codex_arguments`.
+   Reading the release's source at its `rust-v<version>` tag is how to find what
+   a capture does not exercise.
+4. Move `PINNED_CODEX_VERSION`, the version CI checks, the version stated above,
+   and the tests that name it; run the whole suite with `bwrap` and the new
+   `codex` on `PATH`; then regenerate the runtime artifact with
+   `python3 tools/runtime_artifact.py --write`.
+5. Promote the Reviewer commit and `SHA256SUMS` digest into the State workflows
+   by the usual pinned-version procedure.
 
 Use `--policy-ref <40-char-sha>` to review against a specific policy commit.
 Otherwise the tool resolves and records `PalomarRegistry/PalomarPolicy@main` at

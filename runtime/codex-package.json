@@ -4,6 +4,6 @@
   "private": true,
   "description": "Reviewed production Codex CLI closure for Palomar",
   "dependencies": {
-    "@openai/codex": "0.147.0"
+    "@openai/codex": "0.173.0"
   }
 }

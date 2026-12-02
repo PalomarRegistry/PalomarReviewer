@@ -504,6 +504,102 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(self.upstream.requests), 1)
 
+    # The shape pinned Codex sends for a model whose catalog entry uses
+    # Responses Lite: no `tools` field, its tools grouped into namespaces in an
+    # `additional_tools` input item.
+    LITE_TOOLS = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [
+                    {"type": "custom", "name": "exec", "format": {"type": "grammar"}},
+                    {
+                        "type": "function",
+                        "name": "wait",
+                        "parameters": {"type": "object", "properties": {"tools": {"type": "string"}}},
+                    },
+                ],
+            },
+            {"type": "namespace", "name": "clock", "tools": [{"type": "function", "name": "sleep"}]},
+        ],
+    }
+
+    def lite(self, additional: dict | None = None, **fields) -> dict:
+        return {
+            "model": MODEL,
+            "stream": True,
+            "store": False,
+            "tool_choice": "auto",
+            "input": [
+                additional or self.LITE_TOOLS,
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}]},
+            ],
+            **fields,
+        }
+
+    def test_a_responses_lite_request_with_client_run_tools_is_served(self):
+        with running_broker(self.policy()) as (base, ledger, _server):
+            status, _headers, _body = request(base, body=self.lite())
+        self.assertEqual(status, 200)
+        self.assertEqual(ledger.summary()["refusals"], {})
+        self.assertEqual(len(self.upstream.requests), 1)
+
+    def test_a_hosted_tool_is_refused_wherever_the_request_carries_it(self):
+        hosted = {"type": "web_search"}
+        namespace = self.LITE_TOOLS["tools"][0]
+        with running_broker(self.policy()) as (base, ledger, _server):
+            for name, body in (
+                (
+                    "beside the namespaces",
+                    self.lite({**self.LITE_TOOLS, "tools": [*self.LITE_TOOLS["tools"], hosted]}),
+                ),
+                (
+                    "inside a namespace",
+                    self.lite(
+                        {
+                            **self.LITE_TOOLS,
+                            "tools": [{**namespace, "tools": [*namespace["tools"], hosted]}],
+                        }
+                    ),
+                ),
+                (
+                    "in a later input item",
+                    {
+                        **self.lite(),
+                        "input": [
+                            *self.lite()["input"],
+                            {"type": "tool_search_output", "tools": [{"type": "mcp"}]},
+                        ],
+                    },
+                ),
+                (
+                    "a namespace with no tool list",
+                    self.lite({**self.LITE_TOOLS, "tools": [{"type": "namespace"}]}),
+                ),
+                (
+                    "a tool list that is not a list",
+                    self.lite({**self.LITE_TOOLS, "tools": {"type": "custom"}}),
+                ),
+                ("a hosted tool choice", self.lite(tool_choice={"type": "web_search"})),
+                ("a named tool choice", self.lite(tool_choice="web_search")),
+                ("a top-level hosted tool beside Lite input", self.lite(tools=[hosted])),
+            ):
+                with self.subTest(request=name):
+                    status, _headers, _body = request(base, body=body)
+                    self.assertEqual(status, 403)
+        self.assertEqual(self.upstream.requests, [])
+        self.assertEqual(ledger.summary()["refusals"], {"unexpected tools": 8})
+
+    def test_an_output_schema_or_parameter_named_tools_is_not_a_tool_list(self):
+        schema = {"type": "object", "properties": {"tools": {"type": "array"}}}
+        body = self.lite(text={"format": {"type": "json_schema", "schema": schema}})
+        with running_broker(self.policy()) as (base, _ledger, _server):
+            status, _headers, _body = request(base, body=body)
+        self.assertEqual(status, 200)
+
     def test_only_an_explicit_store_false_reaches_the_provider(self):
         """Omitting `store` asks for the provider default, not for none.
 
@@ -1291,12 +1387,7 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
         self.assertNotIn(UPSTREAM_CANARY, events)
 
     def test_the_production_model_is_asked_for_no_reasoning_summary(self):
-        """Pinned Codex has no catalog entry for the production model.
-
-        It runs `gpt-6-sol` on fallback metadata, whose reasoning-summary
-        default is "auto". A review reads no summary, so every request the
-        provider sees asks for the configured effort and nothing else.
-        """
+        """A review reads no summary, so no request asks the provider for one."""
         self.require("sandbox", "codex")
         state = {"turns": 0}
 
@@ -1352,7 +1443,105 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
         for seen in upstream.requests:
             body = json.loads(seen["body"])
             self.assertEqual(body["model"], PRODUCTION_MODEL)
-            self.assertEqual(body["reasoning"], {"effort": "medium"})
+            self.assertEqual(body["reasoning"]["effort"], "medium")
+            self.assertNotIn("summary", body["reasoning"])
+
+    def test_the_production_model_runs_code_mode_through_the_broker(self):
+        """Pinned Codex's own catalog entry for the production model, end to end.
+
+        `gpt-6-sol` is a Responses Lite model in Code Mode: its tools arrive in
+        an `additional_tools` input item, and the model's one tool is a
+        JavaScript `exec` that calls the shell inside the namespace. The fake
+        provider asks for a command, so the round trip proves the tool runs
+        there, with the workspace and without a network.
+        """
+        self.require("sandbox", "codex")
+        script = (
+            'const r = await tools.exec_command({cmd: "cat README.md; '
+            '(curl -sS https://example.com || echo no-network) 2>&1 | tail -1"}); text(r);'
+        )
+        state = {"turns": 0}
+
+        def respond(handler):
+            state["turns"] += 1
+            if state["turns"] == 1:
+                item = {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "namespace": "functions",
+                    "input": script,
+                    "call_id": "call_1",
+                }
+            else:
+                item = {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": json.dumps(self.RESULT)}],
+                }
+            send_stream(
+                handler,
+                sse(
+                    [
+                        {"type": "response.created", "response": {"id": "resp"}},
+                        {"type": "response.output_item.done", "item": item},
+                        {"type": "response.completed", "response": {"id": "resp", "usage": USAGE}},
+                    ]
+                ),
+            )
+
+        with FakeUpstream(respond) as upstream, tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "README.md").write_text("a submitted repository\n", encoding="utf-8")
+            subprocess.run(["git", "init", "--quiet"], cwd=source, check=True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    broker.UPSTREAM_KEY_ENV: UPSTREAM_CANARY,
+                    broker.UPSTREAM_ORIGIN_ENV: upstream.origin,
+                },
+            ):
+                result, usage = engine.execute(
+                    "Return the review result as JSON.",
+                    engine="codex",
+                    command=None,
+                    model=PRODUCTION_MODEL,
+                    cwd=source,
+                    schema=self.SCHEMA,
+                    raw_path=root / "raw" / "metadata.txt",
+                    reasoning_effort="medium",
+                    prompt_cache_key="palomar-test-key",
+                )
+
+        self.assertEqual(result, self.RESULT)
+        self.assertEqual(usage["usage_status"], "recorded")
+        self.assertEqual(usage["broker"]["refusals"], {})
+        self.assertEqual(len(upstream.requests), 2)
+        for seen in upstream.requests:
+            body = json.loads(seen["body"])
+            self.assertEqual(seen["headers"]["x-openai-internal-codex-responses-lite"], "true")
+            self.assertNotIn(UPSTREAM_CANARY, seen["body"].decode("ascii"))
+            self.assertEqual(body["model"], PRODUCTION_MODEL)
+            self.assertEqual(body["prompt_cache_key"], "palomar-test-key")
+            self.assertNotIn("service_tier", body)
+            self.assertNotIn("tools", body)
+            self.assertEqual(body["text"]["verbosity"], "medium")
+            self.assertEqual(body["text"]["format"]["schema"], self.SCHEMA)
+            (additional,) = [item for item in body["input"] if item["type"] == "additional_tools"]
+            self.assertTrue(broker.client_run_tool_list(additional["tools"]))
+            namespaces = {tool["name"] for tool in additional["tools"]}
+            self.assertIn("functions", namespaces)
+            self.assertNotIn("collaboration", namespaces)
+            self.assertNotIn("multi_agent_role", seen["body"].decode("ascii"))
+        (output,) = [
+            item
+            for item in json.loads(upstream.requests[1]["body"])["input"]
+            if item["type"] == "custom_tool_call_output"
+        ]
+        ran = json.dumps(output["output"])
+        self.assertIn("a submitted repository", ran)
+        self.assertIn("no-network", ran)
 
     def test_every_pass_of_a_review_sends_one_cache_key(self):
         """Pinned Codex keys each request by its own session; the broker replaces that."""

@@ -203,7 +203,7 @@ CODEX_PROVIDER_ID = "palomar_broker"
 # integration test against a fake provider. A different release is not refused
 # here, because Codex is installed outside this Python artifact; it is stated so
 # that a drifting client shows up as a named difference rather than a surprise.
-PINNED_CODEX_VERSION = "0.147.0"
+PINNED_CODEX_VERSION = "0.173.0"
 CODEX_VERSION_LINE = f"codex-cli {PINNED_CODEX_VERSION}"
 CODEX_STREAM_IDLE_MS = int((model_broker.UPSTREAM_READ_SECONDS + 60) * 1000)
 
@@ -337,19 +337,27 @@ def codex_arguments(
         # which is shorter than the broker waits.
         "-c",
         f"{provider}.stream_idle_timeout_ms={CODEX_STREAM_IDLE_MS}",
-        # Newer model fallbacks in pinned Codex advertise web search and
-        # multi-agent tools even for a custom provider. The broker must keep
-        # refusing hosted tools, so disable them in the client explicitly.
+        # Pinned Codex's catalog offers web search to `gpt-6-sol` even for a
+        # custom provider, and the broker refuses every hosted tool, so the
+        # client must not ask for one.
         "-c",
         'web_search="disabled"',
+        # The catalog entry also turns on multi-agent v2, which gives the
+        # model `spawn_agent` and its siblings: more model sessions behind the
+        # same per-pass ceilings, doing work no rubric pass asks for. Only the
+        # `agents` table overrides the model's own choice.
         "-c",
-        "features.multi_agent=false",
-        # Pinned Codex has no catalog entry for `gpt-6-sol`, so it runs it on
-        # fallback metadata, which asks the provider for a reasoning summary on
-        # every request. No review reads one, and the model's own catalog entry
-        # in later Codex releases defaults to none, so ask for none.
+        "agents.enabled=false",
+        # The catalog default is "none" already; stating it keeps a review
+        # from paying for summaries nobody reads if that default moves.
         "-c",
         'model_reasoning_summary="none"',
+        # The catalog asks for low verbosity. Reviews were written at the
+        # provider's default, medium, before this model had a catalog entry,
+        # and the prose fields of a review should not get terser because the
+        # client changed.
+        "-c",
+        'model_verbosity="medium"',
     ]
     if reasoning_effort:
         argv.extend(["-c", f"model_reasoning_effort={reasoning_effort}"])
