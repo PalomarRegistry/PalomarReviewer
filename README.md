@@ -841,19 +841,16 @@ broker forwards its own compact ASCII serialization of the request it admitted,
 so what the provider reads is exactly what the broker decided on; a body JSON
 cannot carry, such as one with a non-finite number, is refused.
 
-The provider caches the request's output schema with that prefix: two requests
-that differ only in their schema share nothing. So every Codex pass of a review
-sends one schema, built from every step the rubric names (whether or not this
-review runs it) plus synthesis. Its root is an object with a single required
-`result` property whose `anyOf` lists each pass's own schema, since strict
-structured output needs an object root. The live rubric's union is seven
-variants, 155 properties and four levels deep, well inside the strict-mode
-limits. A sentence appended to the end of each pass's prompt, which is that
-pass's own anyway, tells the model to put its result under `result`. The model
-answers `{"result": ...}`, and the reviewer refuses any other
-envelope, then validates the inner object against the schema of the pass it
-asked for, so an answer that would satisfy another pass's schema is still
-refused. The custom command engine keeps receiving its own pass's schema.
+The provider caches the request's structured-output schema with that prefix,
+and reads it ahead of the prompt: two requests that differ only in their schema
+share almost nothing. A single schema for all passes would have to be a union
+the model picks a member of, and constrained decoding guarantees only the
+union, so a pass can answer in another pass's shape. Codex review passes
+therefore send no structured-output schema. Each pass's own schema is stated at
+the end of its prompt, which is that pass's own part of the prompt anyway, and
+the answer is validated against it as strictly as before; one code fence around
+the whole answer is tolerated, any other prose is not. The `claude` and custom
+command engines are given their pass's schema as before.
 
 Two details are the difference between a boundary and the appearance of one.
 The trusted reviewer, not the broker child, binds the loopback port and holds

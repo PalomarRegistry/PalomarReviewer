@@ -1583,7 +1583,7 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
             self.assertEqual(json.loads(seen["body"])["prompt_cache_key"], key)
 
     def test_passes_with_different_result_schemas_send_one_request_prefix(self):
-        """The provider caches the output schema with the prompt, so every pass sends one."""
+        """The provider caches the output schema with the prompt, so passes send none."""
         self.require("sandbox", "codex")
         passes = {
             "metadata": (
@@ -1608,12 +1608,11 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
                 {"verdict": "pass", "reasons": []},
             ),
         }
-        shared = engine.shared_output_schema([schema for schema, _ in passes.values()])
         policy = "# Binding review policy\n\nShared by every pass.\n" * 50
         answer = {}
 
         def respond(handler):
-            message = {"type": "output_text", "text": json.dumps({"result": answer["result"]})}
+            message = {"type": "output_text", "text": json.dumps(answer["result"])}
             send_stream(
                 handler,
                 sse(
@@ -1653,13 +1652,13 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
                         raw_path=root / "raw" / f"{step}.txt",
                         reasoning_effort="medium",
                         prompt_cache_key="palomar-shared",
-                        output_schema=shared,
+                        schema_in_prompt=True,
                     )
                     self.assertEqual(returned, result)
 
         self.assertEqual(len(upstream.requests), 2)
         first, second = (json.loads(seen["body"]) for seen in upstream.requests)
-        self.assertEqual(first["text"]["format"]["schema"], shared)
+        self.assertNotIn("format", first["text"])
 
         def prefix(body):
             # Everything but the input, and the input up to the pass's prompt.
@@ -1673,6 +1672,8 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
         prompts = [body["input"][-1]["content"][0]["text"] for body in (first, second)]
         self.assertEqual([body["input"][-1]["role"] for body in (first, second)], ["user"] * 2)
         self.assertTrue(all(prompt.startswith(policy) for prompt in prompts))
+        for prompt, (schema, _) in zip(prompts, passes.values(), strict=True):
+            self.assertIn(json.dumps(schema, indent=1), prompt)
 
 
 if __name__ == "__main__":

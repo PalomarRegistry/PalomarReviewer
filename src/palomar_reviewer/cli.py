@@ -905,17 +905,6 @@ def pass_schema(step: dict[str, Any], rubric: dict[str, Any]) -> dict[str, Any]:
     return step_schema_for_rubric(step, rubric.get("schema_version", CURRENT_RUBRIC_VERSION))
 
 
-def shared_output_schema(rubric: dict[str, Any]) -> dict[str, Any]:
-    """The one output schema every pass of a review under this rubric sends.
-
-    Built from every step the rubric names, including one a review may skip,
-    so it depends on the policy alone and not on the submission.
-    """
-    return engine_execution.shared_output_schema(
-        [pass_schema(step, rubric) for step in rubric["steps"]]
-    )
-
-
 def check_outcome(result: dict[str, Any]) -> Any:
     """Return the current check outcome, translating a supported legacy rubric."""
     if "outcome" in result:
@@ -6513,7 +6502,6 @@ def run_review(args: argparse.Namespace) -> int:
         raise ReviewerError(str(error)) from error
     layout = prompt_layout(rubric)
     cache_key = engine_execution.prompt_cache_key(policy_commit=policy_commit, model=args.model)
-    output_schema = shared_output_schema(rubric)
     for step in rubric["steps"]:
         if step["id"] == "proof_account" and not has_proof_account(work / "source", mechanical):
             continue
@@ -6543,7 +6531,7 @@ def run_review(args: argparse.Namespace) -> int:
                 reasoning_effort=args.reasoning_effort,
                 libraries=(work / "libraries") if libraries else None,
                 prompt_cache_key=cache_key,
-                output_schema=output_schema,
+                schema_in_prompt=True,
             )
         except engine_execution.EngineError as error:
             # ReviewerError is the CLI's single operational failure contract;
