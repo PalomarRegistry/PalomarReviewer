@@ -8792,10 +8792,157 @@ def _record_operator_alert_sent(
     return updated
 
 
+SERVICE_ALERTS_PATH = "index/service-alerts.json"
+SERVICE_ALERTS_SCHEMA_VERSION = 1
+CREDIT_OUTAGE_ALERT = "api-credits-exhausted"
+SERVICE_ALERT_KINDS = frozenset({CREDIT_OUTAGE_ALERT})
+# Stored as `review_error` while a review waits for credit. It quotes the
+# provider's sentence, so the status page recognises the outage and shows the
+# submitter its "temporarily out of API credits" notice, not the raw engine log.
+CREDIT_OUTAGE_REVIEW_ERROR = (
+    "The model provider refused the review: You have no credits remaining."
+)
+
+
+def validated_service_alerts(value: Any) -> dict[str, dict[str, Any]]:
+    """The registry-wide operator alerts, refusing any shape not written here.
+
+    One alert per kind of outage, not one per submission: running out of API
+    credit fails every review in the queue, and a message for each of them
+    buries the one thing an operator needs to know.
+    """
+    if value is None:
+        return {}
+    if (
+        not isinstance(value, dict)
+        or set(value) - {"_blob_sha"} != {"schema_version", "alerts"}
+        or type(value.get("schema_version")) is not int
+        or value["schema_version"] != SERVICE_ALERTS_SCHEMA_VERSION
+        or not isinstance(value.get("alerts"), dict)
+    ):
+        raise ReviewerError(f"{SERVICE_ALERTS_PATH} has an unsupported shape")
+    alerts: dict[str, dict[str, Any]] = {}
+    for kind, entry in value["alerts"].items():
+        if kind not in SERVICE_ALERT_KINDS or not isinstance(entry, dict):
+            raise ReviewerError(f"{SERVICE_ALERTS_PATH} names an unsupported alert")
+        status = entry.get("status")
+        expected = (
+            {"status", "raised_at"} if status == "pending"
+            else {"status", "raised_at", "sent_at", "message_id"}
+        )
+        if status not in {"pending", "sent"} or set(entry) != expected:
+            raise ReviewerError(f"{SERVICE_ALERTS_PATH} alert {kind} has an unsupported shape")
+        for field in ("raised_at", "sent_at"):
+            if field in entry and not (
+                isinstance(entry[field], str) and TIMESTAMP_RE.fullmatch(entry[field])
+            ):
+                raise ReviewerError(f"{SERVICE_ALERTS_PATH} alert {kind} {field} is malformed")
+        message_id = entry.get("message_id")
+        if "message_id" in entry and (
+            not isinstance(message_id, int) or isinstance(message_id, bool) or message_id < 1
+        ):
+            raise ReviewerError(f"{SERVICE_ALERTS_PATH} alert {kind} message_id is malformed")
+        alerts[kind] = dict(entry)
+    return alerts
+
+
+def _write_service_alerts(
+    alerts: dict[str, dict[str, Any]], message: str, blob_sha: str | None
+) -> str | None:
+    return put_state(
+        SERVICE_ALERTS_PATH,
+        {"schema_version": SERVICE_ALERTS_SCHEMA_VERSION, "alerts": alerts},
+        message,
+        blob_sha=blob_sha,
+    )
+
+
+def raise_service_alert(kind: str) -> bool:
+    """Queue one maintainer alert for an outage, unless one is already queued.
+
+    Returns whether this call queued it. The write is conditional, so two
+    writers racing to raise the same alert produce one.
+    """
+    current = state_json(SERVICE_ALERTS_PATH)
+    alerts = validated_service_alerts(current)
+    if kind in alerts:
+        return False
+    alerts[kind] = {"status": "pending", "raised_at": utc_now()}
+    _write_service_alerts(
+        alerts, f"Raise maintainer alert {kind}",
+        current.get("_blob_sha") if isinstance(current, dict) else None,
+    )
+    return True
+
+
+def clear_service_alert(kind: str) -> bool:
+    """Forget an outage that is over, so the next one is announced again."""
+    current = state_json(SERVICE_ALERTS_PATH)
+    alerts = validated_service_alerts(current)
+    if kind not in alerts:
+        return False
+    del alerts[kind]
+    _write_service_alerts(
+        alerts, f"Clear maintainer alert {kind}",
+        current.get("_blob_sha") if isinstance(current, dict) else None,
+    )
+    return True
+
+
+def service_alert_message(kind: str, entry: dict[str, Any]) -> str:
+    if kind != CREDIT_OUTAGE_ALERT:
+        raise ReviewerError(f"no message for maintainer alert {kind}")
+    return (
+        "**Palomar reviews are stopped: the OpenAI API account has no credits "
+        "remaining.**\n\n"
+        f"First refused at {entry['raised_at']}. Affected submissions stay "
+        "`awaiting-review` without spending review attempts, and their status pages "
+        "say Palomar is temporarily out of API credits. Reviews resume on the next "
+        "pass after credit is added at "
+        "https://platform.openai.com/settings/organization/billing/. "
+        "This is the only message for this outage; another is sent only after a "
+        "review succeeds and the account runs out again."
+    )
+
+
+def notify_service_alerts(email: str, api_key: str) -> None:
+    """Deliver pending registry-wide alerts, recording each delivery."""
+    current = state_json(SERVICE_ALERTS_PATH)
+    alerts = validated_service_alerts(current)
+    pending = [kind for kind, entry in sorted(alerts.items()) if entry["status"] == "pending"]
+    if not pending:
+        return
+    if not email:
+        raise ReviewerError(f"{operator_notifications.ZULIP_EMAIL_ENV} is required")
+    if not api_key:
+        raise ReviewerError(f"{operator_notifications.ZULIP_API_KEY_ENV} is required")
+    blob_sha = current.get("_blob_sha") if isinstance(current, dict) else None
+    for kind in pending:
+        message_id = operator_notifications.send_zulip_message(
+            service_alert_message(kind, alerts[kind]), email=email, api_key=api_key,
+        )
+        alerts[kind] = {
+            **alerts[kind], "status": "sent", "sent_at": utc_now(), "message_id": message_id,
+        }
+        # Conditional on what was read: a pass that cleared or re-raised the
+        # alert meanwhile wins, and this delivery is not recorded over it.
+        blob_sha = _write_service_alerts(alerts, f"Record maintainer alert {kind}", blob_sha)
+        print(f"sent Zulip message {message_id} for {kind}")
+
+
 def notify_operator_alerts(args: argparse.Namespace) -> int:
     """Deliver durable non-submitter diagnostics to the maintainer channel."""
-    del args
     failures = 0
+    email = os.environ.get(operator_notifications.ZULIP_EMAIL_ENV, "").strip()
+    api_key = os.environ.get(operator_notifications.ZULIP_API_KEY_ENV, "").strip()
+    try:
+        notify_service_alerts(email, api_key)
+    except Exception as error:
+        failures += 1
+        print(f"error: notifying maintainers of a service outage failed: {error}",
+              file=sys.stderr)
+    if getattr(args, "service_only", False):
+        return 1 if failures else 0
     pending = []
     for record in open_submissions():
         try:
@@ -8810,8 +8957,6 @@ def notify_operator_alerts(args: argparse.Namespace) -> int:
     if not pending:
         print("No pending operator alerts.")
         return 1 if failures else 0
-    email = os.environ.get(operator_notifications.ZULIP_EMAIL_ENV, "").strip()
-    api_key = os.environ.get(operator_notifications.ZULIP_API_KEY_ENV, "").strip()
     if not email:
         raise ReviewerError(f"{operator_notifications.ZULIP_EMAIL_ENV} is required")
     if not api_key:
@@ -10274,7 +10419,15 @@ def auto(args: argparse.Namespace) -> int:
             print("::endgroup::", flush=True)
 
     reviews_started = 0
+    # Set once the provider says the account has no credit. Every later review
+    # in this pass would be refused the same way, so none is started, and none
+    # is reported as unattempted: asking for another pass would only be
+    # refused again.
+    credits_exhausted = False
+    review_succeeded = False  # by a review that had been waiting for credit
     for position, record in enumerate(to_review):
+        if credits_exhausted:
+            continue
         if reviews_started >= args.max_reviews or position >= MAX_RENDER_CHECKS_PER_PASS:
             unattempted.append(record)
             continue
@@ -10331,6 +10484,9 @@ def auto(args: argparse.Namespace) -> int:
             if not record.get("registry_correction"):
                 record_review_duration(time.monotonic() - started)
             advanced += 1
+            # Only a review that had waited for credit proves the outage is
+            # over; checking on every success would cost a read per pass.
+            review_succeeded |= record.get("review_error") == CREDIT_OUTAGE_REVIEW_ERROR
         except RenderPending as error:
             log_record_failure(
                 record, "rendering", error, f"rendering deferred for {record['id']}: {error}",
@@ -10404,6 +10560,19 @@ def auto(args: argparse.Namespace) -> int:
                         renderability_error=str(error)[:500],
                         review_retry_after=utc_after(RENDER_RECHECK_SECONDS),
                     )
+                elif review_begun and credit_exhausted_error(str(error)):
+                    # Not the submission's failure, and not one more attempt
+                    # would cure: give back the attempt `begin_review` counted,
+                    # so an outage cannot walk the queue into review-failed.
+                    credits_exhausted = True
+                    advance_state(
+                        fresh,
+                        "awaiting-review",
+                        "The automated review is waiting for Palomar's API credits to be restored",
+                        review_attempts=max(0, int(fresh.get("review_attempts") or 0) - 1),
+                        review_error=CREDIT_OUTAGE_REVIEW_ERROR,
+                        review_retry_after=utc_after(REVIEW_RETRY_BACKOFF_SECONDS),
+                    )
                 elif gate_complete:
                     advance_state(
                         fresh,
@@ -10433,6 +10602,18 @@ def auto(args: argparse.Namespace) -> int:
                     )
         finally:
             print("::endgroup::", flush=True)
+
+    # One alert for the outage, raised by whichever pass meets it first and
+    # cleared by the first waiting review that succeeds after it, so the next
+    # outage is announced too. Neither may fail the pass: the records already say what
+    # happened, and the next pass tries again.
+    try:
+        if credits_exhausted and raise_service_alert(CREDIT_OUTAGE_ALERT):
+            print(f"raised maintainer alert {CREDIT_OUTAGE_ALERT}")
+        elif review_succeeded and clear_service_alert(CREDIT_OUTAGE_ALERT):
+            print(f"cleared maintainer alert {CREDIT_OUTAGE_ALERT}")
+    except ReviewerError as error:
+        print(f"::warning::could not update {SERVICE_ALERTS_PATH}: {error}", file=sys.stderr)
 
     if unattempted:
         print(f"{len(unattempted)} item(s) left for a later pass: "
@@ -10905,6 +11086,11 @@ def build_parser() -> argparse.ArgumentParser:
     notify_parser = commands.add_parser(
         "notify-operator-alerts",
         help="post pending Palomar-owned diagnostics to the maintainer Zulip channel",
+    )
+    notify_parser.add_argument(
+        "--service-only",
+        action="store_true",
+        help="deliver only registry-wide outage alerts, without scanning submissions",
     )
     notify_parser.set_defaults(func=notify_operator_alerts)
     reconcile_alerts = commands.add_parser(

@@ -268,7 +268,10 @@ class AlertRecoveryTests(unittest.TestCase):
         state = self.state()
         state["operator_alerts"]["items"][0]["key"] = "forged"
         self.assertFalse(cli.finished_with(state))
-        with patch.object(cli, "open_submissions", return_value=[state]):
+        with (
+            patch.object(cli, "open_submissions", return_value=[state]),
+            patch.object(cli, "notify_service_alerts"),
+        ):
             self.assertEqual(cli.notify_operator_alerts(None), 1)
 
     def test_corrupt_cached_evidence_is_refused(self):

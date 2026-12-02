@@ -11363,6 +11363,12 @@ class FailureDiagnosticTests(unittest.TestCase):
 
 
 class OperatorAlertTests(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        stub = mock.patch.object(cli, "notify_service_alerts")
+        stub.start()
+        self.addCleanup(stub.stop)
+
     def pending_state(self):
         state = {
             "id": "a1b2c3d4e5f6",
@@ -12703,3 +12709,191 @@ class RequeueReviewTests(unittest.TestCase):
         args = parser.parse_args(["requeue-review", "--credit-exhausted"])
         self.assertIs(args.func, cli.requeue_review)
         self.assertFalse(args.apply)
+
+
+class CreditOutageTests(ScansThroughSubmissionState, unittest.TestCase):
+    """An exhausted provider balance waits; it does not spend review attempts."""
+
+    PROVIDER_ERROR = ReviewerError(
+        "bwrap failed (1): " + "x" * 600
+        + "stream disconnected before completion: You have no credits remaining. "
+        "Add credits to continue using the API"
+    )
+
+    def row(self, ident, **fields):
+        # A registry correction skips the renderability check, which keeps
+        # these tests about the review itself.
+        return {
+            "id": ident, "status": "awaiting-review", "events": [],
+            "created_at": "2026-08-01T00:00:00Z",
+            "registry_correction": {"schema_version": 1},
+            "_blob_sha": f"sha-{ident}", **fields,
+        }
+
+    def opts(self):
+        return SimpleNamespace(
+            max_reviews=5, policy_ref="main", engine="codex", model=None,
+            reasoning_effort=None, command=None, work_dir=".palomar-reviews",
+        )
+
+    def run_pass(self, rows, run_review):
+        live = {row["id"]: dict(row) for row in rows}
+        writes = []
+
+        def put(path, value, message, blob_sha=None):
+            writes.append((path, value))
+            identifier = path.split("/")[1]
+            live[identifier] = {**value, "_blob_sha": f"{blob_sha}+"}
+            return f"{blob_sha}+"
+
+        with (
+            mock.patch.object(cli, "open_index", return_value={"open": list(live)}),
+            mock.patch.object(cli, "submission_state", side_effect=lambda i: dict(live[i])),
+            mock.patch.object(cli, "put_state", side_effect=put),
+            mock.patch.object(cli, "run_review", side_effect=run_review),
+            mock.patch.object(cli, "raise_service_alert", return_value=True) as raised,
+            mock.patch.object(cli, "clear_service_alert", return_value=True) as cleared,
+        ):
+            result = cli.auto(self.opts())
+        return result, writes, live, raised, cleared
+
+    def test_an_out_of_credits_failure_keeps_the_submission_waiting(self):
+        rows = [self.row("aaaaaaaaaaaa", review_attempts=2), self.row("bbbbbbbbbbbb")]
+        result, writes, live, raised, cleared = self.run_pass(
+            rows, run_review=self.PROVIDER_ERROR
+        )
+        self.assertEqual(result, 1)
+        waiting = live["aaaaaaaaaaaa"]
+        self.assertEqual(waiting["status"], "awaiting-review")
+        self.assertEqual(waiting["review_attempts"], 2)
+        self.assertEqual(waiting["review_error"], cli.CREDIT_OUTAGE_REVIEW_ERROR)
+        self.assertIsNotNone(waiting["review_retry_after"])
+        self.assertIn("API credits", waiting["events"][-1]["note"])
+        self.assertTrue(cli.credit_exhausted_error(waiting["review_error"]))
+        self.assertFalse(cli._exhausted_review(waiting))
+        # The rest of the pass starts no review the provider would refuse.
+        self.assertNotIn("bbbbbbbbbbbb", {path.split("/")[1] for path, _ in writes})
+        raised.assert_called_once_with(cli.CREDIT_OUTAGE_ALERT)
+        cleared.assert_not_called()
+
+    def test_repeated_outages_never_reach_review_failed(self):
+        row = self.row("aaaaaaaaaaaa")
+        for _ in range(cli.REVIEW_ATTEMPT_LIMIT + 2):
+            _, _, live, _, _ = self.run_pass([row], run_review=self.PROVIDER_ERROR)
+            row = {**live["aaaaaaaaaaaa"], "review_retry_after": None}
+        self.assertEqual(row["status"], "awaiting-review")
+        self.assertEqual(row["review_attempts"], 0)
+
+    def test_other_failures_still_spend_the_attempt(self):
+        _, _, live, raised, _ = self.run_pass(
+            [self.row("aaaaaaaaaaaa")], run_review=ReviewerError("engine exploded")
+        )
+        self.assertEqual(live["aaaaaaaaaaaa"]["review_attempts"], 1)
+        self.assertEqual(live["aaaaaaaaaaaa"]["review_error"], "engine exploded")
+        raised.assert_not_called()
+
+    def test_a_review_that_waited_for_credit_clears_the_alert(self):
+        waited = self.row("aaaaaaaaaaaa", review_error=cli.CREDIT_OUTAGE_REVIEW_ERROR)
+        _, _, _, raised, cleared = self.run_pass([waited], run_review=None)
+        cleared.assert_called_once_with(cli.CREDIT_OUTAGE_ALERT)
+        raised.assert_not_called()
+        _, _, _, _, cleared = self.run_pass([self.row("bbbbbbbbbbbb")], run_review=None)
+        cleared.assert_not_called()
+
+
+class ServiceAlertTests(unittest.TestCase):
+    def stored(self, alerts):
+        return {"schema_version": 1, "alerts": alerts, "_blob_sha": "alerts-sha"}
+
+    def test_an_outage_is_raised_once(self):
+        with (
+            mock.patch.object(cli, "state_json", return_value=None),
+            mock.patch.object(cli, "put_state") as write,
+            mock.patch.object(cli, "utc_now", return_value="2026-12-02T00:00:00Z"),
+        ):
+            self.assertTrue(cli.raise_service_alert(cli.CREDIT_OUTAGE_ALERT))
+        self.assertEqual(write.call_args.args[0], cli.SERVICE_ALERTS_PATH)
+        self.assertEqual(write.call_args.args[1], {"schema_version": 1, "alerts": {
+            cli.CREDIT_OUTAGE_ALERT: {"status": "pending", "raised_at": "2026-12-02T00:00:00Z"},
+        }})
+        self.assertIsNone(write.call_args.kwargs["blob_sha"])
+        existing = self.stored({cli.CREDIT_OUTAGE_ALERT: {
+            "status": "sent", "raised_at": "2026-12-02T00:00:00Z",
+            "sent_at": "2026-12-02T00:05:00Z", "message_id": 7,
+        }})
+        with (
+            mock.patch.object(cli, "state_json", return_value=existing),
+            mock.patch.object(cli, "put_state") as write,
+        ):
+            self.assertFalse(cli.raise_service_alert(cli.CREDIT_OUTAGE_ALERT))
+        write.assert_not_called()
+
+    def test_clearing_is_conditional_and_idempotent(self):
+        existing = self.stored({cli.CREDIT_OUTAGE_ALERT: {
+            "status": "pending", "raised_at": "2026-12-02T00:00:00Z",
+        }})
+        with (
+            mock.patch.object(cli, "state_json", return_value=existing),
+            mock.patch.object(cli, "put_state") as write,
+        ):
+            self.assertTrue(cli.clear_service_alert(cli.CREDIT_OUTAGE_ALERT))
+        self.assertEqual(write.call_args.args[1]["alerts"], {})
+        self.assertEqual(write.call_args.kwargs["blob_sha"], "alerts-sha")
+        with (
+            mock.patch.object(cli, "state_json", return_value=self.stored({})),
+            mock.patch.object(cli, "put_state") as write,
+        ):
+            self.assertFalse(cli.clear_service_alert(cli.CREDIT_OUTAGE_ALERT))
+        write.assert_not_called()
+
+    def test_unknown_shapes_are_refused(self):
+        for value in (
+            {"schema_version": 2, "alerts": {}},
+            {"schema_version": 1, "alerts": {"something-else": {}}},
+            {"schema_version": 1, "alerts": {cli.CREDIT_OUTAGE_ALERT: {"status": "sent",
+                                                                       "raised_at": "x"}}},
+        ):
+            with self.subTest(value), self.assertRaises(ReviewerError):
+                cli.validated_service_alerts(value)
+
+    def test_a_pending_outage_is_delivered_once_and_recorded(self):
+        existing = self.stored({cli.CREDIT_OUTAGE_ALERT: {
+            "status": "pending", "raised_at": "2026-12-02T00:00:00Z",
+        }})
+        with (
+            mock.patch.dict(os.environ, {
+                "PALOMAR_ZULIP_EMAIL": "bot@example.com", "PALOMAR_ZULIP_API_KEY": "secret",
+            }),
+            mock.patch.object(cli, "state_json", return_value=existing),
+            mock.patch.object(cli, "open_submissions") as scanned,
+            mock.patch.object(
+                cli.operator_notifications, "send_zulip_message", return_value=99
+            ) as send,
+            mock.patch.object(cli, "put_state", return_value="new-sha") as write,
+        ):
+            self.assertEqual(
+                cli.notify_operator_alerts(SimpleNamespace(service_only=True)), 0
+            )
+        scanned.assert_not_called()
+        self.assertIn("no credits remaining", send.call_args.args[0])
+        recorded = write.call_args.args[1]["alerts"][cli.CREDIT_OUTAGE_ALERT]
+        self.assertEqual(recorded["status"], "sent")
+        self.assertEqual(recorded["message_id"], 99)
+        self.assertEqual(write.call_args.kwargs["blob_sha"], "alerts-sha")
+        cli.validated_service_alerts({"schema_version": 1, "alerts": {
+            cli.CREDIT_OUTAGE_ALERT: recorded}})
+
+    def test_a_sent_outage_is_not_sent_again(self):
+        existing = self.stored({cli.CREDIT_OUTAGE_ALERT: {
+            "status": "sent", "raised_at": "2026-12-02T00:00:00Z",
+            "sent_at": "2026-12-02T00:05:00Z", "message_id": 7,
+        }})
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(cli, "state_json", return_value=existing),
+            mock.patch.object(cli.operator_notifications, "send_zulip_message") as send,
+        ):
+            self.assertEqual(
+                cli.notify_operator_alerts(SimpleNamespace(service_only=True)), 0
+            )
+        send.assert_not_called()
