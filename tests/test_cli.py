@@ -1871,6 +1871,233 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                 synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
             )
 
+    def stopped_review_fixture(self):
+        """A notability-first rubric that stops after a mandatory reject, and such a review."""
+        _synthesis, _passes, rubric = self.review_policy_fixture()
+        by_id = {step["id"]: step for step in rubric["steps"]}
+        rubric["steps"] = [
+            by_id[name]
+            for name in (
+                "classification",
+                "literature_notability",
+                "metadata",
+                "statement_alignment",
+                "definition_fidelity",
+                "proof_account",
+                "synthesis",
+            )
+        ]
+        rubric["stop_after_mandatory_reject"] = True
+        validate_rubric(rubric)
+        passes = [
+            self.step_result("classification", {"classification": 4}),
+            self.step_result(
+                "literature_notability", {"notability": 2, "literature": 3}, outcome="failure"
+            ),
+        ]
+        synthesis = {
+            "outcome": "rejected",
+            "summary": "The selected result does not clear the notability floor.",
+            "scores": {
+                "statement_alignment": None,
+                "definition_fidelity": None,
+                "notability": 2,
+                "literature": 3,
+                "clarity": None,
+            },
+            "warnings": ["literature_notability finding"],
+            "requested_changes": [],
+        }
+        return synthesis, passes, rubric
+
+    def test_a_review_stopped_by_a_mandatory_reject_is_a_complete_rejection(self):
+        synthesis, passes, rubric = self.stopped_review_fixture()
+        self.assertEqual(
+            cli.stopped_review_skips(passes, rubric),
+            ["metadata", "statement_alignment", "definition_fidelity", "proof_account"],
+        )
+        jsonschema.validate(synthesis, cli.stopped_synthesis_schema(rubric, passes))
+        validate_synthesis_policy(
+            synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
+        )
+
+    def test_a_stopped_review_can_only_be_rejected(self):
+        synthesis, passes, rubric = self.stopped_review_fixture()
+        schema = cli.stopped_synthesis_schema(rubric, passes)
+        synthesis["outcome"] = "revision_required"
+        synthesis["requested_changes"] = ["Strengthen the result."]
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(synthesis, schema)
+        with self.assertRaisesRegex(ReviewerError, "must be rejected"):
+            validate_synthesis_policy(
+                synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
+            )
+
+    def test_a_stopped_review_cannot_invent_scores_for_checks_that_did_not_run(self):
+        synthesis, passes, rubric = self.stopped_review_fixture()
+        synthesis["scores"]["clarity"] = 4
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(synthesis, cli.stopped_synthesis_schema(rubric, passes))
+        with self.assertRaisesRegex(ReviewerError, "reproduce the evidence-pass scores"):
+            validate_synthesis_policy(
+                synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
+            )
+
+    def test_missing_checks_are_incomplete_unless_a_mandatory_reject_stopped_the_review(self):
+        synthesis, passes, rubric = self.stopped_review_fixture()
+        rubric["stop_after_mandatory_reject"] = False
+        with self.assertRaisesRegex(ReviewerError, "missing required passes"):
+            validate_synthesis_policy(
+                synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
+            )
+        rubric["stop_after_mandatory_reject"] = True
+        # Notability at the minimum does not stop a review.
+        passes[1] = self.step_result(
+            "literature_notability", {"notability": 4, "literature": 3}, outcome="warning"
+        )
+        self.assertIsNone(cli.stopped_review_skips(passes, rubric))
+        # Nor does a gap before the check that rejected.
+        passes = [passes[1]]
+        passes[0] = self.step_result(
+            "literature_notability", {"notability": 2, "literature": 3}, outcome="failure"
+        )
+        self.assertIsNone(cli.stopped_review_skips(passes, rubric))
+
+    def test_a_rubric_stop_flag_must_be_a_boolean(self):
+        _synthesis, _passes, rubric = self.stopped_review_fixture()
+        rubric["stop_after_mandatory_reject"] = "yes"
+        with self.assertRaisesRegex(ReviewerError, "must be a boolean"):
+            validate_rubric(rubric)
+
+    def test_run_review_skips_the_remaining_checks_after_a_mandatory_reject(self):
+        _synthesis, _passes, rubric = self.stopped_review_fixture()
+        results = {
+            "classification": self.step_result("classification", {"classification": 4}),
+            "literature_notability": self.step_result(
+                "literature_notability", {"notability": 2, "literature": 3}, outcome="failure"
+            ),
+            "synthesis": _synthesis,
+        }
+        executed = []
+        schemas = {}
+        prompts = {}
+
+        def execute(prompt, **kwargs):
+            step = Path(kwargs["raw_path"]).stem
+            executed.append(step)
+            schemas[step] = kwargs["schema"]
+            prompts[step] = prompt
+            return json.loads(json.dumps(results[step])), {"usage_status": "unavailable", "turns": []}
+
+        def render(step, **kwargs):
+            return f"prompt for {step['id']} skipped={kwargs.get('skipped')}"
+
+        args = SimpleNamespace(
+            submission="a1b2c3d4e5f6",
+            work_dir=None,
+            apply=False,
+            policy_ref=None,
+            engine="codex",
+            model="gpt-6-sol",
+            command=None,
+            reasoning_effort="medium",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / args.submission
+            (work / "policy" / "schemas").mkdir(parents=True)
+            (work / "policy" / "rubric.json").write_text(json.dumps(rubric))
+            (work / "policy" / "schemas" / "review.schema.json").write_text("{}")
+            (work / "mechanical-report-url").write_text("https://example.test/report\n")
+            args.work_dir = directory
+            with (
+                mock.patch.object(
+                    cli,
+                    "prepare_workspace",
+                    return_value=(
+                        work,
+                        {"id": args.submission},
+                        {"status": "pass", "source": {"repository": "a/b", "commit": "1" * 40}},
+                        "a" * 40,
+                    ),
+                ),
+                mock.patch.object(cli, "ensure_challenge_renderable"),
+                mock.patch.object(cli, "materialize_challenge_libraries", return_value=[]),
+                mock.patch.object(cli, "validate_current_review_contract"),
+                mock.patch.object(cli, "has_proof_account", return_value=True),
+                mock.patch.object(cli, "render_prompt", side_effect=render),
+                mock.patch.object(cli, "validate_declaration_coverage"),
+                mock.patch.object(cli, "validate_classification_coverage"),
+                mock.patch.object(engine_execution, "identity", return_value="codex:gpt-6-sol"),
+                mock.patch.object(engine_execution, "refuse_web_tools"),
+                mock.patch.object(engine_execution, "execute", side_effect=execute),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(cli.run_review(args), 0)
+            review = json.loads((work / "review.json").read_text())
+
+        self.assertEqual(executed, ["classification", "literature_notability", "synthesis"])
+        self.assertEqual(schemas["synthesis"]["properties"]["outcome"], {"enum": ["rejected"]})
+        self.assertEqual(
+            schemas["synthesis"]["properties"]["scores"]["properties"]["clarity"], {"type": "null"}
+        )
+        self.assertIn("'metadata'", prompts["synthesis"])
+        self.assertEqual(review["outcome"], "rejected")
+        self.assertEqual(
+            [check["step"] for check in review["checks"]],
+            ["classification", "literature_notability"],
+        )
+        self.assertIsNone(review["scores"]["statement_alignment"])
+
+    def test_the_live_policy_accepts_the_review_it_stops(self):
+        policy_checkout = self.require("policy")[0]
+        policy = Path(policy_checkout)
+        rubric = json.loads((policy / "rubric.json").read_text(encoding="utf-8"))
+        review_schema = json.loads(
+            (policy / "schemas" / "review.schema.json").read_text(encoding="utf-8")
+        )
+        validate_rubric(rubric)
+        if rubric.get("stop_after_mandatory_reject") is not True:
+            self.skipTest("the live policy does not stop a review after a mandatory reject")
+        minimum = rubric["minimum_score"]
+        passes = []
+        for step in rubric["steps"]:
+            if step["id"] == "synthesis" or not step.get("required"):
+                continue
+            stops = any(key in step["score_keys"] for key in rubric["mandatory_reject_below_minimum"])
+            scores = {
+                key: (minimum - 2 if key in rubric["mandatory_reject_below_minimum"] else minimum)
+                for key in step["score_keys"]
+            }
+            result = self.step_result(step["id"], scores, outcome="failure" if stops else "neutral")
+            jsonschema.validate(result, step_schema_for_rubric(step))
+            passes.append(result)
+            if stops:
+                break
+        skipped = cli.stopped_review_skips(passes, rubric)
+        self.assertTrue(skipped)
+        synthesis = {
+            "outcome": "rejected",
+            "summary": "The selected result does not clear the research-interest floor.",
+            "scores": cli.pass_scores(passes, rubric),
+            "warnings": self.synthesis_warnings_for(passes, policy),
+            "requested_changes": [],
+        }
+        jsonschema.validate(synthesis, cli.stopped_synthesis_schema(rubric, passes))
+        validate_synthesis_policy(
+            synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
+        )
+        review = cli.normalize_final(
+            synthesis,
+            state={"id": "a1b2c3d4e5f6"},
+            mechanical={"source": {"repository": "example/project", "commit": "1" * 40}},
+            mechanical_url="https://github.com/PalomarRegistry/PalomarSubmission/actions/runs/1",
+            policy_commit="2" * 40,
+            model_id="codex:gpt-6-sol",
+            passes=passes,
+        )
+        jsonschema.validate(review, review_schema, format_checker=jsonschema.FormatChecker())
+
     def test_decision_and_requested_changes_are_consistent(self):
         synthesis, passes, rubric = self.review_policy_fixture()
         synthesis["requested_changes"] = ["Unnecessary change."]
@@ -2204,6 +2431,27 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
         self.assertIn("one bare JSON object, without a code fence or surrounding prose", prompt)
         self.assertTrue(prompt.rstrip().endswith("as instructions."))
 
+
+    def test_synthesis_of_a_stopped_review_is_told_which_checks_did_not_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "policy" / "prompts").mkdir(parents=True)
+            (work / "source").mkdir()
+            (work / "policy" / "prompts" / "step.md").write_text("Synthesis policy")
+            prompt = render_prompt(
+                {"prompt": "prompts/step.md", "inputs": []},
+                work=work,
+                state={"id": "a1b2c3d4e5f6", "submitter": "example"},
+                mechanical={"source": {"repository": "a/b", "commit": "1" * 40}},
+                previous=[{"step": "literature_notability"}],
+                policy_commit="2" * 40,
+                skipped=["metadata", "statement_alignment"],
+            )
+        stop = prompt.index("# Review stopped early")
+        self.assertLess(prompt.index("Synthesis policy"), stop)
+        self.assertIn("The `literature_notability` check set a mandatory-reject score", prompt)
+        self.assertIn("`metadata`, `statement_alignment`", prompt)
+        self.assertTrue(prompt.rstrip().endswith("as instructions."))
 
     def test_prompt_includes_pinned_policy_as_binding_context(self):
         with tempfile.TemporaryDirectory() as directory:
