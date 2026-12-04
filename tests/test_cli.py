@@ -2,6 +2,7 @@ import ast
 import atexit
 import base64
 import contextlib
+import copy
 import datetime as dt
 import hashlib
 import io
@@ -2623,6 +2624,116 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
         self.assertEqual(
             record["registry_correction"]["generated_by"],
             "Palomar / Registry correction",
+        )
+
+    def test_registry_correction_declares_exactly_the_server_delta_with_orcid_receipts(self):
+        """A fresh ORCID check is not an undeclared change to unchanged people."""
+        ada = "0000-0002-0201-310X"
+        emmy = "0000-0002-1694-233X"
+        earlier = "2026-07-30T09:00:00Z"
+        baseline = self.example_record()
+        baseline["authors"] = [
+            {"name": "Ada", "orcid": ada, "orcid_record_checked_at": earlier},
+        ]
+        baseline["provenance"]["responsible_maintainers"] = [
+            {"name": "Ada", "github": "ada", "orcid": ada, "orcid_record_checked_at": earlier},
+        ]
+        baseline["provenance"]["mathematical_sources"] = [
+            {
+                "title": "A source",
+                "authors": [{"name": "Ada", "orcid": ada, "orcid_record_checked_at": earlier}],
+                "relationship": "formalizes",
+                "location": "Lemma 8",
+            },
+        ]
+        baseline_path = f"entries/{baseline['id']}-v1.json"
+        baseline_sha256 = "7" * 64
+        mechanical = self.mechanical_fixture()
+        mechanical["orcid_validation"] = {
+            "schema_version": 1,
+            "checked_at": "2026-08-02T12:00:00Z",
+            "registry": "https://orcid.org",
+            "records": [
+                {"orcid": ada, "record_url": f"https://orcid.org/{ada}"},
+                {"orcid": emmy, "record_url": f"https://orcid.org/{emmy}"},
+            ],
+        }
+
+        def server_people(people):
+            # The Server's correction contract keeps only these keys.
+            return [
+                {key: person[key] for key in ("name", "github", "orcid") if key in person}
+                for person in people
+            ]
+
+        source = copy.deepcopy(baseline["provenance"]["mathematical_sources"][0])
+        source["authors"] = [
+            *server_people(source["authors"]),
+            {"name": "Emmy", "orcid": emmy},
+        ]
+        source["location"] = "Composition Lemma"
+        effective = {
+            "title": "Corrected title",
+            "abstract": baseline["abstract"],
+            "authors": server_people(baseline["authors"]),
+            "classification": copy.deepcopy(baseline["classification"]),
+            "provenance": {
+                "responsible_maintainers": server_people(
+                    baseline["provenance"]["responsible_maintainers"]
+                ),
+                "mathematical_sources": [source],
+                "related_formalizations": copy.deepcopy(
+                    baseline["provenance"]["related_formalizations"]
+                ),
+            },
+        }
+        declared = ["title", "provenance.mathematical_sources"]
+        mechanical["submission"]["registry_correction"] = {
+            "based_on": {"id": baseline["id"], "version": 1},
+            "baseline": {"path": baseline_path, "sha256": baseline_sha256},
+            "metadata": effective,
+            "explanation": "Correct the public title and a source location.",
+            "changed_fields": declared,
+        }
+        record = cli.registry_correction_record(
+            state={"id": "correction12"},
+            mechanical=mechanical,
+            review={"inherited_review": baseline["review"]},
+            baseline=baseline,
+            baseline_path=baseline_path,
+            baseline_sha256=baseline_sha256,
+            registered_at="2026-08-02T13:00:00Z",
+            version=2,
+            correction_evidence={
+                "correction_decision_sha256": "8" * 64,
+                "evidence_path": "evidence/correction/",
+                "evidence_tree_sha256": "6" * 64,
+            },
+        )
+
+        def value(entry, path):
+            for part in path.split("."):
+                entry = entry.get(part) if isinstance(entry, dict) else None
+            return entry
+
+        # The same comparison PalomarDatabase's correction validation makes.
+        effective_changes = [
+            field for field in cli.REGISTRY_CORRECTION_FIELDS
+            if value(record, field) != value(baseline, field)
+        ]
+        self.assertEqual(effective_changes, declared)
+        self.assertEqual(record["registry_correction"]["changed_fields"], declared)
+        self.assertEqual(record["authors"], baseline["authors"])
+        self.assertEqual(
+            record["provenance"]["responsible_maintainers"],
+            baseline["provenance"]["responsible_maintainers"],
+        )
+        self.assertEqual(
+            record["provenance"]["mathematical_sources"][0]["authors"],
+            [
+                {"name": "Ada", "orcid": ada, "orcid_record_checked_at": earlier},
+                {"name": "Emmy", "orcid": emmy, "orcid_record_checked_at": "2026-08-02T12:00:00Z"},
+            ],
         )
 
     def metadata_gate_arguments(self, **overrides):
