@@ -35,8 +35,8 @@ from palomar_reviewer import broker, engine
 UPSTREAM_CANARY = "sk-palomar-canary-upstream-key-0123456789"
 CAPABILITY = "capability-for-exactly-one-pass"
 MODEL = "gpt-5.6-sol"
-# Production runs a model pinned Codex has no catalog entry for.
-PRODUCTION_MODEL = "gpt-6-sol"
+# Production runs a model pinned Codex has its own catalog entry for.
+PRODUCTION_MODEL = "gpt-6.2-sol"
 USAGE = {
     "input_tokens": 1000,
     "input_tokens_details": {"cached_tokens": 400},
@@ -1449,7 +1449,7 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
     def test_the_production_model_runs_code_mode_through_the_broker(self):
         """Pinned Codex's own catalog entry for the production model, end to end.
 
-        `gpt-6-sol` is a Responses Lite model in Code Mode: its tools arrive in
+        The production model is a Responses Lite model in Code Mode: its tools arrive in
         an `additional_tools` input item, and the model's one tool is a
         JavaScript `exec` that calls the shell inside the namespace. The fake
         provider asks for a command, so the round trip proves the tool runs

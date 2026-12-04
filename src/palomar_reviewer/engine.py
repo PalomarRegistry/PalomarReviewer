@@ -275,6 +275,11 @@ def require_pinned_codex() -> None:
         )
 
 
+# The context window pinned Codex is told the model has, which is where it
+# compacts a pass's conversation: the provider's long-context price threshold.
+CODEX_CONTEXT_WINDOW_TOKENS = usage_accounting.GPT_5_6_SOL_LONG_CONTEXT_INPUT_TOKENS
+
+
 def codex_arguments(
     *,
     schema_name: str,
@@ -358,6 +363,12 @@ def codex_arguments(
         # client changed.
         "-c",
         'model_verbosity="medium"',
+        # A request over 272,000 input tokens is billed at twice the input and
+        # cache rates for the whole request. The newer Sol catalog entries let
+        # a conversation grow to 500,000 before compacting, so the window is
+        # held where `gpt-6-sol`'s own entry puts it, below that price step.
+        "-c",
+        f"model_context_window={CODEX_CONTEXT_WINDOW_TOKENS}",
     ]
     if reasoning_effort:
         argv.extend(["-c", f"model_reasoning_effort={reasoning_effort}"])

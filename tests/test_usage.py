@@ -181,6 +181,34 @@ class UsageAccountingTests(unittest.TestCase):
             0.30,
         )
 
+    def test_gpt_6_2_sol_has_its_own_prices_and_no_fallback(self):
+        turn = self.usage(
+            input_tokens=272_000, cached=100_000, cache_write=20_000, output=10_000
+        )
+        # 152k ordinary at $2, 100k cached at $0.10, 20k writes at $2.50,
+        # 10k output at $10: only the cache read differs from 6 Sol.
+        self.assertAlmostEqual(
+            usage_accounting.usage_cost(
+                usage_accounting.GPT_6_2_SOL_MODEL, self.evidence(turn)
+            ),
+            0.464,
+        )
+        accounting = self.accounting(
+            usage_accounting.GPT_6_2_SOL_MODEL, [self.entry("metadata", turn)]
+        )
+        self.assertIn("$0.46 at current base list prices", usage_accounting.spend_summary(accounting))
+        # The broker's runaway estimate uses the same schedule, not the 5.6 Sol
+        # fallback for an unlisted model, which would double it.
+        counts = {"input_tokens": 100_000, "cached_input_tokens": 50_000, "output_tokens": 10_000}
+        self.assertAlmostEqual(
+            usage_accounting.responses_usage_cost(counts, usage_accounting.GPT_6_2_SOL_MODEL),
+            0.205,
+        )
+        self.assertAlmostEqual(
+            usage_accounting.responses_usage_cost(counts, "codex:gpt-6.2-sol"),
+            0.205,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
