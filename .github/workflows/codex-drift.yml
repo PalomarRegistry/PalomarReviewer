@@ -33,4 +33,4 @@ jobs:
             --cache "$RUNNER_TEMP/palomar-codex-npm-cache"
           printf '%s\n' "$codex_runtime/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Compare the pin with the model and the latest release
-        run: python3 tools/codex_drift.py --model gpt-6-sol
+        run: python3 tools/codex_drift.py --model gpt-6.2-sol

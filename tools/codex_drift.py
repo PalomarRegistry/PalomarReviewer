@@ -29,7 +29,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "src" / "palomar_reviewer" / "engine.py"
 REGISTRY = "https://registry.npmjs.org/@openai%2fcodex"
-PRODUCTION_MODEL = "gpt-6-sol"
+PRODUCTION_MODEL = "gpt-6.2-sol"
 MAX_MINOR_LAG = 10
 VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
