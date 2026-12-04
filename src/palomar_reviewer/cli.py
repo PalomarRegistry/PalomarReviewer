@@ -201,6 +201,17 @@ REVIEW_SCHEMA_VERSION = 3
 REVIEW_OUTCOMES = ("neutral", "revision_required", "rejected")
 REGISTRY_CORRECTION_SCHEMA_VERSION = 1
 REGISTRY_CORRECTION_KIND = "registry-metadata-correction"
+# The fields a Registry correction may change, as the Server and the database name them.
+REGISTRY_CORRECTION_FIELDS = (
+    "title",
+    "abstract",
+    "authors",
+    "classification.arxiv",
+    "classification.msc2020",
+    "provenance.responsible_maintainers",
+    "provenance.mathematical_sources",
+    "provenance.related_formalizations",
+)
 LEGACY_CHECK_OUTCOMES = {"pass": "neutral", "warn": "warning", "fail": "failure"}
 
 SCORE_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 5}, {"type": "null"}]}
@@ -7080,6 +7091,86 @@ def registry_record(
     return record
 
 
+def _person_identity(person: Any) -> tuple[Any, Any, Any] | None:
+    if not isinstance(person, dict):
+        return None
+    return (person.get("name"), person.get("github"), person.get("orcid"))
+
+
+def corrected_metadata(
+    metadata: dict[str, Any],
+    baseline: dict[str, Any],
+    changed_fields: list[str],
+    receipts: dict[str, str],
+) -> dict[str, Any]:
+    """The correction's metadata, with the baseline's bytes wherever it is unchanged.
+
+    The Server's delta compares people by name, GitHub login and ORCID iD only,
+    and the database compares the whole record. A field outside `changed_fields`
+    is therefore the baseline's value exactly, and a person carried over unchanged
+    inside a corrected list keeps the baseline's ORCID check time. Only a person
+    the correction adds or alters takes this run's receipt, so a fresh ORCID check
+    never shows up as an undeclared change.
+    """
+    effective = copy.deepcopy(metadata)
+    baseline_provenance = baseline.get("provenance", {})
+    for field in changed_fields:
+        if field not in REGISTRY_CORRECTION_FIELDS:
+            raise ReviewerError(f"registry correction names an unknown field {field!r}")
+    if "title" not in changed_fields:
+        effective["title"] = baseline["title"]
+    if "abstract" not in changed_fields:
+        effective["abstract"] = baseline["abstract"]
+    if "authors" not in changed_fields:
+        effective["authors"] = copy.deepcopy(baseline["authors"])
+    for key in ("arxiv", "msc2020"):
+        if f"classification.{key}" not in changed_fields:
+            effective["classification"][key] = copy.deepcopy(baseline["classification"][key])
+    for key in (
+        "responsible_maintainers", "mathematical_sources", "related_formalizations"
+    ):
+        if f"provenance.{key}" not in changed_fields:
+            effective["provenance"][key] = copy.deepcopy(baseline_provenance[key])
+
+    checked: dict[tuple[Any, Any, Any], str] = {}
+    baseline_people = [
+        *baseline.get("authors", []),
+        *baseline_provenance.get("responsible_maintainers", []),
+        *(
+            person
+            for source in baseline_provenance.get("mathematical_sources", [])
+            if isinstance(source, dict)
+            for person in source.get("authors", [])
+        ),
+    ]
+    for person in baseline_people:
+        identity = _person_identity(person)
+        if identity is not None and person.get("orcid_record_checked_at"):
+            checked.setdefault(identity, person["orcid_record_checked_at"])
+
+    def check(people: Any) -> None:
+        if not isinstance(people, list):
+            return
+        for person in people:
+            if not isinstance(person, dict) or not person.get("orcid"):
+                continue
+            earlier = checked.get(_person_identity(person))
+            if earlier is not None:
+                person["orcid_record_checked_at"] = earlier
+            else:
+                checked_people([person], receipts)
+
+    if "authors" in changed_fields:
+        check(effective["authors"])
+    if "provenance.responsible_maintainers" in changed_fields:
+        check(effective["provenance"]["responsible_maintainers"])
+    if "provenance.mathematical_sources" in changed_fields:
+        for source in effective["provenance"]["mathematical_sources"]:
+            if isinstance(source, dict):
+                check(source.get("authors", []))
+    return effective
+
+
 def registry_correction_record(
     *,
     state: dict[str, Any],
@@ -7125,12 +7216,12 @@ def registry_correction_record(
     # A correction keeps its baseline's verification and render provenance, so
     # its contract follows the baseline's generation, not the new report's.
     corrected_schema = 5 if baseline.get("schema_version") == 5 else 4
-    effective = copy.deepcopy(correction["metadata"])
-    receipts = orcid_receipts(mechanical)
-    checked_people(effective["authors"], receipts)
-    checked_people(effective["provenance"]["responsible_maintainers"], receipts)
-    for source in effective["provenance"]["mathematical_sources"]:
-        checked_people(source.get("authors", []), receipts)
+    effective = corrected_metadata(
+        correction["metadata"],
+        baseline,
+        correction["changed_fields"],
+        orcid_receipts(mechanical),
+    )
     record.update(
         {
             "schema_version": corrected_schema,
