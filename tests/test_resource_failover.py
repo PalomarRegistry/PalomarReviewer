@@ -9,6 +9,7 @@ from palomar_reviewer import cli, resource_failover, workflow_recovery
 PROFILE = "palomar-namespace-16x32-v1"
 LABEL = resource_failover.NAMESPACE_PROFILES[PROFILE]
 AWS = "palomar-aws-r7i-16xlarge-v1"
+OPERATOR_PROFILES = (AWS, "palomar-baif-c8a-48xlarge-v1")
 
 
 class ResourceEvidenceTests(unittest.TestCase):
@@ -50,29 +51,30 @@ class ResourceEvidenceTests(unittest.TestCase):
         self.assertIsNone(resource_failover.timeout_evidence(jobs, run,
             {"execution": {"profile": "palomar-namespace-32x64-v1"}}))
 
-    def test_aws_evidence_requires_the_operator_execution_that_chose_it(self):
-        aws = "palomar-aws-r7i-16xlarge-v1"
-        operator = {"execution": {"profile": aws, "operator": {"id": 477956, "login": "kim-em"}}}
-        report = {**self.report(), "execution_profile": aws, "verification_profile": {"id": aws}}
-        self.assertEqual(resource_failover.report_evidence(report, 42, operator),
-                         {"kind": "oom", "profile": aws, "run_id": 42})
-        automatic = {"execution": {"profile": aws, "automatic": {}}}
-        for state in (None, {}, automatic, {"execution": {"profile": PROFILE, "operator": {}}}):
-            with self.subTest(state=state):
-                self.assertIsNone(resource_failover.report_evidence(report, 42, state))
-        unnamed = {key: value for key, value in report.items() if key != "execution_profile"}
-        self.assertIsNone(resource_failover.report_evidence(unnamed, 42, {}))
-        run = {"databaseId": 42, "attempt": 1, "conclusion": "timed_out"}
-        job = {"name": "verify", "run_id": 42, "run_attempt": 1, "status": "completed",
-               "conclusion": "timed_out", "labels": [aws]}
-        jobs = {"total_count": 1, "jobs": [job]}
-        self.assertEqual(resource_failover.timeout_evidence(jobs, run, operator),
-                         {"kind": "timeout", "profile": aws, "run_id": 42})
-        self.assertIsNone(resource_failover.timeout_evidence(jobs, run, {}))
-        self.assertIsNone(resource_failover.timeout_evidence(jobs, run, automatic))
-        namespace = {"total_count": 1, "jobs": [{**job, "labels": [
-            LABEL, "namespace-features:container.privileged=true"]}]}
-        self.assertIsNone(resource_failover.timeout_evidence(namespace, run, operator))
+    def test_operator_evidence_requires_the_operator_execution_that_chose_it(self):
+        for aws in OPERATOR_PROFILES:
+            with self.subTest(profile=aws):
+                operator = {"execution": {"profile": aws, "operator": {"id": 477956, "login": "kim-em"}}}
+                report = {**self.report(), "execution_profile": aws, "verification_profile": {"id": aws}}
+                self.assertEqual(resource_failover.report_evidence(report, 42, operator),
+                                 {"kind": "oom", "profile": aws, "run_id": 42})
+                automatic = {"execution": {"profile": aws, "automatic": {}}}
+                for state in (None, {}, automatic, {"execution": {"profile": PROFILE, "operator": {}}}):
+                    with self.subTest(state=state):
+                        self.assertIsNone(resource_failover.report_evidence(report, 42, state))
+                unnamed = {key: value for key, value in report.items() if key != "execution_profile"}
+                self.assertIsNone(resource_failover.report_evidence(unnamed, 42, {}))
+                run = {"databaseId": 42, "attempt": 1, "conclusion": "timed_out"}
+                job = {"name": "verify", "run_id": 42, "run_attempt": 1, "status": "completed",
+                       "conclusion": "timed_out", "labels": [aws]}
+                jobs = {"total_count": 1, "jobs": [job]}
+                self.assertEqual(resource_failover.timeout_evidence(jobs, run, operator),
+                                 {"kind": "timeout", "profile": aws, "run_id": 42})
+                self.assertIsNone(resource_failover.timeout_evidence(jobs, run, {}))
+                self.assertIsNone(resource_failover.timeout_evidence(jobs, run, automatic))
+                namespace = {"total_count": 1, "jobs": [{**job, "labels": [
+                    LABEL, "namespace-features:container.privileged=true"]}]}
+                self.assertIsNone(resource_failover.timeout_evidence(namespace, run, operator))
 
     def ingest(self, *, untrusted=False, missing=False, timed_out=False, mode="full", synthetic=False,
                aws=False):
