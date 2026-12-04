@@ -8,8 +8,9 @@ from .errors import ReviewerError
 
 # A report may name an operator-only profile only when a Technical Maintainer
 # recorded that profile for the admitted execution: its runner is launched by
-# hand (PalomarSubmission ops/aws-runner) and is never the catalogue default.
-OPERATOR_ONLY_PROFILES = {"palomar-aws-r7i-16xlarge-v1"}
+# hand (PalomarSubmission ops/aws-runner, ops/baif-runner) and is never the
+# catalogue default.
+OPERATOR_ONLY_PROFILES = {"palomar-aws-r7i-16xlarge-v1", "palomar-baif-c8a-48xlarge-v1"}
 PROFILES = {
     "palomar-standard-v1", "palomar-namespace-16x32-v1", "palomar-namespace-32x64-v1",
     *OPERATOR_ONLY_PROFILES,
