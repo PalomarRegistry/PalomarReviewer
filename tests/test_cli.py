@@ -527,8 +527,8 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             mock.patch.object(cli, "validate_archive_token") as validate_token,
             mock.patch.object(
                 cli,
-                "_ensure_archive_fork",
-                return_value=("PalomarArchive/upstream--network-root--fixture", False),
+                "_ensure_archive_repository",
+                return_value=("PalomarArchive/upstream--network-root--fixture", False, True),
             ) as ensure_fork,
             mock.patch.object(cli, "_ensure_archive_actions_disabled") as ensure_actions,
             mock.patch.object(cli, "_ensure_archive_ruleset") as ensure_ruleset,
@@ -572,7 +572,9 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             mock.patch.object(cli, "_archive_get", side_effect=archive_get),
             mock.patch.object(cli, "validate_archive_token"),
             mock.patch.object(
-                cli, "_ensure_archive_fork", return_value=("PalomarArchive/new-owner--project", True)
+                cli,
+                "_ensure_archive_repository",
+                return_value=("PalomarArchive/new-owner--project", True, False),
             ) as ensure_fork,
             mock.patch.object(cli, "_ensure_archive_actions_disabled") as ensure_actions,
             mock.patch.object(cli, "_ensure_archive_ruleset"),
@@ -788,7 +790,7 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
         """
         network_root = "upstream/network-root"
         fork = f"{cli.ARCHIVE_OWNER}/{cli.archive_repository_name(network_root)}"
-        state = {"forked": fork_exists}
+        state = {"forked": fork_exists, "created": False}
         log = events if events is not None else []
 
         def archive_get(endpoint, _context):
@@ -797,15 +799,27 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             repository = endpoint.removeprefix("repos/")
             if repository == fork and not state["forked"]:
                 return None
+            if repository == fork and state["created"]:
+                return {
+                    "full_name": repository,
+                    "fork": False,
+                    "description": cli.archive_repository_description(network_root),
+                    "permissions": {"admin": True, "push": True},
+                }
             metadata = {"full_name": repository, "source": {"full_name": network_root}}
             if repository == fork:
+                metadata["fork"] = True
                 metadata["permissions"] = {"admin": fork_admin, "push": True}
             return metadata
 
         def archive_api(endpoint, *, method="GET", body=None, check=True):
-            if endpoint.endswith("/forks"):
-                log.append("fork")
+            if endpoint == f"orgs/{cli.ARCHIVE_OWNER}/repos":
+                self.assertEqual(method, "POST")
+                self.assertEqual(body["name"], fork.split("/", 1)[1])
+                self.assertEqual(body["visibility"], "public")
+                log.append("create")
                 state["forked"] = True
+                state["created"] = True
                 return subprocess.CompletedProcess(["gh", "api"], 0, "{}", "")
             self.assertEqual((endpoint, method, check), (f"repos/{fork}/actions/permissions", "GET", False))
             log.append("actions")
@@ -962,7 +976,7 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                 archive_get.call_args.args[0], "repos/PalomarArchive/fixture"
             )
 
-    def test_new_archive_fork_is_verified_before_a_ruleset_a_demotion_or_a_push(self):
+    def test_new_archive_repository_is_verified_before_a_ruleset_a_demotion_or_a_push(self):
         events = []
         fork, archive_get, archive_api = self.archive_world(
             subprocess.CompletedProcess(["gh", "api"], 0, json.dumps({"enabled": False}), ""),
@@ -982,7 +996,7 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                 cli, "_drop_archive_admin", side_effect=lambda _fork: events.append("demote")
             ),
             mock.patch.object(
-                cli, "_ensure_archive_ref", side_effect=lambda *_args: events.append("push")
+                cli, "_ensure_archive_ref", side_effect=lambda *_args, **_kwargs: events.append("push")
             ),
         ):
             preservation = preserve_sources(
@@ -993,10 +1007,10 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                 dry_run=False,
             )
 
-        self.assertEqual(events, ["fork", "actions", "ruleset", "demote", "push"])
+        self.assertEqual(events, ["create", "actions", "ruleset", "demote", "push"])
         self.assertEqual(preservation["repositories"][0]["fork_repository"], fork)
 
-    def test_new_archive_fork_that_can_run_actions_stops_the_whole_lifecycle(self):
+    def test_new_archive_repository_that_can_run_actions_stops_the_whole_lifecycle(self):
         fork, archive_get, archive_api = self.archive_world(
             subprocess.CompletedProcess(["gh", "api"], 0, json.dumps({"enabled": True}), ""),
             fork_exists=False,
@@ -1042,7 +1056,7 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             mock.patch.object(cli, "_ensure_archive_ruleset"),
             mock.patch.object(cli, "_drop_archive_admin"),
             mock.patch.object(
-                cli, "_ensure_archive_ref", side_effect=lambda *_args: events.append("push")
+                cli, "_ensure_archive_ref", side_effect=lambda *_args, **_kwargs: events.append("push")
             ),
             contextlib.redirect_stdout(printed),
         ):
@@ -1080,7 +1094,7 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             mock.patch.object(cli, "_ensure_archive_ruleset") as ensure_ruleset,
             mock.patch.object(cli, "_drop_archive_admin") as drop_admin,
             mock.patch.object(
-                cli, "_ensure_archive_ref", side_effect=lambda *_args: events.append("push")
+                cli, "_ensure_archive_ref", side_effect=lambda *_args, **_kwargs: events.append("push")
             ) as push,
             self.assertRaisesRegex(ReviewerError, "has not been demoted there"),
         ):
@@ -1129,13 +1143,187 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             push.assert_not_called()
             ensure_ruleset.assert_not_called()
 
+    def test_new_archive_repository_is_a_plain_repository_not_a_fork(self):
+        # A fork would copy every branch of the source, so a new archive
+        # repository is created empty and receives only preserved history.
+        network_root = "upstream/network-root"
+        expected = f"{cli.ARCHIVE_OWNER}/{cli.archive_repository_name(network_root)}"
+        created = {}
+        calls = []
+
+        def archive_get(endpoint, _context):
+            self.assertEqual(endpoint, f"repos/{expected}")
+            return created.get("metadata")
+
+        def archive_api(endpoint, *, method="GET", body=None, check=True):
+            calls.append((endpoint, method, body))
+            created["metadata"] = {
+                "full_name": expected,
+                "fork": False,
+                "description": body["description"],
+            }
+            return subprocess.CompletedProcess(["gh", "api"], 0, "{}", "")
+
+        with (
+            mock.patch.object(cli, "_archive_get", side_effect=archive_get),
+            mock.patch.object(cli, "archive_api", side_effect=archive_api),
+        ):
+            result = cli._ensure_archive_repository("example/project", network_root)
+
+        self.assertEqual(result, (expected, True, False))
+        self.assertEqual(len(calls), 1)
+        endpoint, method, body = calls[0]
+        self.assertEqual((endpoint, method), (f"orgs/{cli.ARCHIVE_OWNER}/repos", "POST"))
+        self.assertNotIn("/forks", endpoint)
+        self.assertEqual(
+            body,
+            {
+                "name": cli.archive_repository_name(network_root),
+                "description": "Palomar archive copy of upstream/network-root (preserved commits only)",
+                "visibility": "public",
+                "has_issues": False,
+                "has_projects": False,
+                "has_wiki": False,
+                "has_discussions": False,
+                "auto_init": False,
+            },
+        )
+
+    def test_existing_archive_repositories_are_recognised_by_kind(self):
+        network_root = "upstream/network-root"
+        expected = f"{cli.ARCHIVE_OWNER}/{cli.archive_repository_name(network_root)}"
+        cases = [
+            # A fork an earlier run made stays in use, so its records stay valid.
+            ({"fork": True, "source": {"full_name": "Upstream/Network-Root"}}, (expected, False, True)),
+            ({"fork": True, "source": {"full_name": "other/network"}}, "another fork network"),
+            # A plain copy is this network's only if it says so.
+            (
+                {"fork": False, "description": cli.archive_repository_description("Upstream/Network-Root")},
+                (expected, False, False),
+            ),
+            ({"fork": False, "description": None}, "not marked as the archive copy"),
+            (
+                {"fork": False, "description": cli.archive_repository_description("other/network")},
+                "not marked as the archive copy",
+            ),
+        ]
+        for metadata, outcome in cases:
+            with (
+                self.subTest(metadata=metadata),
+                mock.patch.object(
+                    cli, "_archive_get", return_value={"full_name": expected, **metadata}
+                ),
+                mock.patch.object(cli, "archive_api") as archive_api,
+            ):
+                if isinstance(outcome, str):
+                    with self.assertRaisesRegex(ReviewerError, outcome):
+                        cli._ensure_archive_repository("example/project", network_root)
+                else:
+                    self.assertEqual(
+                        cli._ensure_archive_repository("example/project", network_root), outcome
+                    )
+                archive_api.assert_not_called()
+
+    def test_plain_archive_repository_receives_full_history_and_no_extra_receipt_field(self):
+        mechanical = self.mechanical_fixture()
+        mechanical["project_dependencies"] = []
+
+        def archive_get(endpoint, _context):
+            if "/git/commits/" in endpoint:
+                return {"sha": endpoint.rsplit("/", 1)[-1]}
+            repository = endpoint.removeprefix("repos/")
+            return {"full_name": repository, "source": {"full_name": repository}}
+
+        for is_fork in (False, True):
+            with (
+                self.subTest(is_fork=is_fork),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.object(cli, "_archive_get", side_effect=archive_get),
+                mock.patch.object(cli, "validate_archive_token"),
+                mock.patch.object(
+                    cli,
+                    "_ensure_archive_repository",
+                    return_value=("PalomarArchive/example--project--fixture", True, is_fork),
+                ),
+                mock.patch.object(cli, "_ensure_archive_actions_disabled"),
+                mock.patch.object(cli, "_ensure_archive_ruleset"),
+                mock.patch.object(cli, "_drop_archive_admin"),
+                mock.patch.object(cli, "_ensure_archive_ref") as ensure_ref,
+            ):
+                preservation = preserve_sources(
+                    Path(directory),
+                    mechanical,
+                    permanent_id="PALOMAR-2026-08-01-000012",
+                    version=1,
+                    dry_run=False,
+                )
+                receipt = json.loads((Path(directory) / "source-archive.json").read_text())
+            self.assertTrue(ensure_ref.call_args_list)
+            for call in ensure_ref.call_args_list:
+                self.assertEqual(call.kwargs, {"shallow": is_fork})
+            for rows in (preservation["repositories"], receipt["repositories"]):
+                for row in rows:
+                    self.assertEqual(set(row), {"source_repository", "commit", "fork_repository", "ref"})
+
+    def test_archive_push_fetches_history_only_for_a_plain_repository(self):
+        commit = "1" * 40
+        ref = f"refs/tags/palomar/PALOMAR-2026-08-01-000012-v1/{commit}"
+        commands = []
+
+        def fake_run(command, **_kwargs):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        for shallow in (True, False):
+            commands.clear()
+
+            with (
+                self.subTest(shallow=shallow),
+                mock.patch.dict(os.environ, {"PALOMAR_ARCHIVE_TOKEN": "token"}),
+                mock.patch.object(cli, "run", side_effect=fake_run),
+            ):
+                cli._push_archive_ref(
+                    "example/project", commit, "PalomarArchive/example--fixture", ref, shallow=shallow
+                )
+            fetch = next(command for command in commands if "fetch" in command)
+            push = next(command for command in commands if "push" in command)
+            self.assertIn("--no-tags", fetch)
+            self.assertEqual("--depth=1" in fetch, shallow)
+            self.assertEqual(fetch[-2:], ["https://github.com/example/project.git", commit])
+            # Only the preservation ref is pushed: never a branch, never all refs.
+            self.assertEqual(
+                push[-2:],
+                ["https://github.com/PalomarArchive/example--fixture.git", f"{commit}:{ref}"],
+            )
+
+    def test_an_empty_archive_repository_has_no_ref_yet(self):
+        # A new plain archive repository answers Git data reads with 409 until
+        # its first preservation ref is pushed.
+        empty = subprocess.CompletedProcess(
+            ["gh", "api"],
+            1,
+            '{"message":"Git Repository is empty."}',
+            "gh: Git Repository is empty. (HTTP 409)",
+        )
+        with mock.patch.object(cli, "archive_api", return_value=empty):
+            self.assertIsNone(cli._archive_get("repos/a/b/git/ref/tags/x", "reading", empty_is_absent=True))
+            with self.assertRaisesRegex(ReviewerError, "HTTP 409"):
+                cli._archive_get("repos/a/b", "reading")
+        conflict = subprocess.CompletedProcess(["gh", "api"], 1, "", "gh: Conflict (HTTP 409)")
+        with (
+            mock.patch.object(cli, "archive_api", return_value=conflict),
+            self.assertRaisesRegex(ReviewerError, "HTTP 409"),
+        ):
+            cli._archive_get("repos/a/b/git/ref/tags/x", "reading", empty_is_absent=True)
+
     def test_archive_ref_retries_until_an_asynchronous_fork_is_ready(self):
         fork = "PalomarArchive/example--fixture"
         commit = "1" * 40
         ref = f"refs/tags/palomar/PALOMAR-2026-08-01-000012-v1/{commit}"
         pushes = 0
 
-        def archive_get(endpoint, _context):
+        def archive_get(endpoint, _context, *, empty_is_absent=False):
+            self.assertTrue(empty_is_absent)
             if "/git/ref/" in endpoint:
                 if pushes < 2:
                     return None
@@ -1146,8 +1334,9 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                 return {"sha": commit}
             raise AssertionError(f"unexpected archive endpoint: {endpoint}")
 
-        def push_archive_ref(source, pushed_commit, pushed_fork, pushed_ref):
+        def push_archive_ref(source, pushed_commit, pushed_fork, pushed_ref, *, shallow):
             nonlocal pushes
+            self.assertTrue(shallow)
             self.assertEqual((source, pushed_commit), ("example/project", commit))
             self.assertEqual((pushed_fork, pushed_ref), (fork, ref))
             pushes += 1

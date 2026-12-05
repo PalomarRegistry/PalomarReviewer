@@ -204,7 +204,7 @@ that changes a submission's record refuses
 to run unless `PALOMAR_ALLOW_STATE_WRITES=1` is set, because that record is
 live and private and writing to it should be deliberate. Registration also
 requires `PALOMAR_ARCHIVE_TOKEN`, belonging to the dedicated machine account
-that can create and write forks in the `PalomarArchive` organization.
+that can create and write repositories in the `PalomarArchive` organization.
 
 Install the reviewed Codex lock, and give the reviewer the provider key under
 the upstream-only name the broker reads:
@@ -514,15 +514,24 @@ workflow run and renderer commit, revalidates every stored evidence check and th
 score-to-outcome policy, binds registered metadata to the mechanically recorded
 `formalization.yaml` digest, and preserves the submitted repository, every Git
 dependency, and any separately recorded substantive formalization. Repositories
-in the same GitHub fork network share one native fork in `PalomarArchive`; each
-registered commit receives a record-specific
-`refs/tags/palomar/PALOMAR-…-vN/<sha>` ref. If any source, fork, commit, or ref
-cannot be created and read back exactly, registration stops before a database
-branch is published. GitHub creates forks asynchronously, so the reviewer waits
-for their Git objects and ref-writing endpoint to become ready before treating
-a preservation operation as failed. Preservation refs are written with an
-authenticated Git push, which also transfers a commit that GitHub has not yet
-copied into the new fork. If a source repository has been renamed or
+in the same GitHub fork network share one archive repository in `PalomarArchive`;
+each registered commit receives a record-specific
+`refs/tags/palomar/PALOMAR-…-vN/<sha>` ref. A new archive repository is a plain
+repository, not a GitHub fork: it is created empty, with the description
+`Palomar archive copy of <network root> (preserved commits only)` that later runs
+check, and receives only the preserved commits and the history reachable from
+them. A fork would copy every branch of the source, unrelated work in progress
+included, and keep the whole fork network reachable through the archive. Archive
+forks made before this change stay in use so the records that name them remain
+valid; they are recognised by their fork network. If any source, archive
+repository, commit, or ref cannot be created and read back exactly, registration
+stops before a database branch is published. GitHub creates forks
+asynchronously, so for an existing fork the reviewer waits for its Git objects
+and ref-writing endpoint to become ready before treating a preservation
+operation as failed. Preservation refs are written with an authenticated Git
+push of the one ref: into a fork, which shares its network's history, the commit
+alone is fetched and pushed; into a plain repository, the commit's full history
+is, since GitHub refuses a push whose history it cannot connect. If a source repository has been renamed or
 transferred since verification, the reviewer uses GitHub's returned canonical
 name for archive operations while retaining the submitted location in the
 preservation receipt.
@@ -612,19 +621,19 @@ workflows). That credential therefore also needs `Actions: read and write` on
 GitHub resources; the workflow does not sign up an account. Add the account as
 an ordinary organization member and store its credential as
 `PALOMAR_ARCHIVE_TOKEN`. Registration verifies the credential's identity,
-creates a repository-level ruleset on each new public fork that permits new
+creates a repository-level ruleset on each new public archive repository that permits new
 `refs/tags/palomar/**/*` tags but prevents updating or deleting existing ones,
 and then removes the machine account's repository-admin grant so it falls back
 to the organization's base Write role. Preservation refs carry submitter-authored
-trees, workflow files included, so before anything is pushed to a fork the
-reviewer reads that fork's own Actions setting. On the run that creates the
-fork, while the account is still its administrator, the setting must read back
-disabled or nothing is pushed, no ruleset is written, and the account is not
-demoted. Later runs preserving into the same fork ask again, and an enabled
+trees, workflow files included, so before anything is pushed to an archive
+repository the reviewer reads that repository's own Actions setting. On the run
+that creates it, while the account is still its administrator, the setting must
+read back disabled or nothing is pushed, no ruleset is written, and the account
+is not demoted. Later runs preserving into the same repository ask again, and an enabled
 setting still refuses; but reading that setting needs the administrator grant
 the creating run gave up, so GitHub answers those reads with a 403. That
 specific 403 is announced as a warning and preservation continues, but only
-once the fork's own metadata confirms the account no longer administers it:
+once the repository's own metadata confirms the account no longer administers it:
 an interrupted or hand-made lifecycle leaves the grant in place, and a 403
 that the demotion cannot explain refuses like any other. Where the excuse does
 hold, refusing would refuse every re-preservation for a state the reviewer
@@ -634,12 +643,12 @@ organization administrator can turn Actions on for a repository; giving the
 reviewer a second credential with `Administration: read` would close it, at the
 cost of another credential to hold. Any other failed read still refuses, and the
 `PalomarRepairs` fork, whose account is never demoted, is checked strictly every
-time. The account makes native forks, adds
+time. The account creates archive repositories, adds
 new preservation refs, and stars the original top-level source after its
 registration completes. `palomar-review star-registered` is idempotent: it
 verifies each star before recording it in private state, and an interrupted or
 failed pass is retried without affecting the registered record. Dependencies and
-archive forks are not starred. GitHub redacts a
+archive repositories are not starred. GitHub redacts a
 ruleset's bypass-actor list after that demotion; the reviewer verifies every
 remaining ruleset field on later registrations, while creation verifies the
 complete rule, including its empty bypass list, before dropping administrator
