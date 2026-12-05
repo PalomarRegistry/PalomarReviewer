@@ -495,6 +495,96 @@ class EngineExecutionTests(unittest.TestCase):
                 )
         self.assertEqual(seen["policy"].prompt_cache_key, "palomar-key")
 
+    def test_a_pass_can_carry_its_schema_in_the_prompt_instead(self):
+        metadata = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["step"],
+            "properties": {"step": {"type": "string", "enum": ["metadata"]}},
+        }
+
+        def run(message, *, schema_in_prompt=True):
+            seen = {}
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "raw" / "step.txt"
+
+                def completed(argv, **kwargs):
+                    seen["argv"] = argv
+                    seen["prompt"] = kwargs["input_text"]
+                    output = raw.parent / ".step.txt.engine-output"
+                    (output / "message.txt").write_text(message, encoding="utf-8")
+                    return SimpleNamespace(stdout="")
+
+                with (
+                    mock.patch.object(
+                        engine,
+                        "isolated_command",
+                        side_effect=lambda _engine, argv, **_kwargs: argv,
+                    ),
+                    mock.patch.object(engine, "_run", side_effect=completed),
+                    fake_broker(),
+                ):
+                    result, _usage = engine.execute(
+                        "review this",
+                        engine="codex",
+                        command=None,
+                        model="gpt-test",
+                        cwd=root,
+                        schema=metadata,
+                        raw_path=raw,
+                        schema_in_prompt=schema_in_prompt,
+                    )
+            return result, seen
+
+        result, seen = run('{"step":"metadata"}')
+        self.assertEqual(result, {"step": "metadata"})
+        self.assertNotIn("--output-schema", seen["argv"])
+        self.assertEqual(seen["prompt"], engine.prompt_with_schema("review this", metadata))
+        self.assertTrue(seen["prompt"].startswith("review this\n"))
+        self.assertIn(json.dumps(metadata, indent=1), seen["prompt"])
+        # One fence around the whole answer is tolerated; prose is not.
+        self.assertEqual(run('```json\n{"step":"metadata"}\n```')[0], {"step": "metadata"})
+        for message in ('Here it is: {"step":"metadata"}', '{"step":"metadata"} done'):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(engine.EngineError, "did not return a JSON object"):
+                    run(message)
+        # With no structured output to hold it, the pass's schema still decides.
+        for message in ('{"step":"synthesis"}', '{"step":"metadata","extra":1}', "{}"):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(engine.EngineError, "schema"):
+                    run(message)
+        _result, seen = run('{"step":"metadata"}', schema_in_prompt=False)
+        self.assertIn("--output-schema", seen["argv"])
+        self.assertEqual(seen["prompt"], "review this")
+
+    def test_a_custom_command_is_not_given_the_schema_in_its_prompt(self):
+        schema = {"type": "object", "required": ["step"], "properties": {"step": {}}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                mock.patch.object(
+                    engine,
+                    "isolated_command",
+                    side_effect=lambda _engine, argv, **_kwargs: argv,
+                ),
+                mock.patch.object(
+                    engine, "_run", return_value=SimpleNamespace(stdout='{"step":"x"}')
+                ) as runner,
+            ):
+                result, _usage = engine.execute(
+                    "review this",
+                    engine="command",
+                    command="reviewer",
+                    model=None,
+                    cwd=root,
+                    schema=schema,
+                    raw_path=root / "raw" / "step.txt",
+                    schema_in_prompt=True,
+                )
+        self.assertEqual(result, {"step": "x"})
+        self.assertEqual(runner.call_args.kwargs["input_text"], "review this")
+
     def test_a_pass_whose_broker_left_no_account_is_refused(self):
         turn = {
             "input_tokens": 1,

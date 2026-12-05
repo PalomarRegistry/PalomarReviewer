@@ -38,7 +38,12 @@ The contract, exactly:
   `prompt_cache_key` to it and forwards its own serialization of the object it
   admitted, so what the provider reads is exactly what was decided on. Without
   one, the original bytes are forwarded. The key is a cache routing hint and
-  never a credential.
+  never a credential. With it, what pinned Codex makes up afresh in every
+  process is made the same for every pass under that key: client-made input
+  item ids are derived from their position, the session headers from the key, and
+  per-turn analytics (`client_metadata`, `x-codex-turn-metadata`) are not
+  forwarded. This happens after admission and only replaces identifiers or
+  drops metadata, so it cannot make an admitted request do anything new.
 * Request headers are forwarded from a fixed allowlist of what pinned Codex
   sends, and response headers from what it reads. Anything else a process in
   the namespace invents is dropped rather than handed to the provider, and
@@ -70,6 +75,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -220,6 +226,20 @@ FORWARDED_REQUEST_HEADERS = (
     "x-codex-turn-state",
 )
 MAX_FORWARDED_HEADER_BYTES = 16 * 1024
+# What pinned Codex makes up afresh in every process: its session (named by
+# three headers and the window header's prefix), per-turn analytics in
+# `x-codex-turn-metadata` and the body's `client_metadata`, and the id of each
+# input item it creates, a type prefix and a UUIDv7. With a cache key set the
+# broker replaces each with what the key and the item's place determine, so passes
+# whose requests begin alike reach the provider alike. Ids the provider
+# assigned have another shape and are left as they are.
+SESSION_HEADERS = ("session-id", "thread-id", "x-client-request-id")
+WINDOW_HEADER = "x-codex-window-id"
+PER_PROCESS_HEADERS = ("x-codex-turn-metadata",)
+PER_PROCESS_FIELDS = ("client_metadata",)
+CLIENT_ITEM_ID = re.compile(
+    r"([a-z]+)_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
 # Tools the client runs itself. A hosted tool would have the provider act on
 # the internet for whoever asked, which is not something this reviewer's policy
 # says its passes can do. A namespace only groups tools, and the tools inside it
@@ -233,6 +253,36 @@ TOOL_CHOICE_MODES = frozenset({"auto", "none", "required"})
 # `previous_response_id`, `prompt` and `conversation` reach for provider-side
 # state this reviewer does not keep.
 REFUSED_REQUEST_FIELDS = ("background", "previous_response_id", "prompt", "conversation")
+
+
+def derived_uuid(*parts: str) -> str:
+    """A UUIDv7-shaped identifier fixed by `parts`, in place of a random one."""
+    digest = bytearray(hashlib.sha256("\0".join(parts).encode("utf-8")).digest()[:16])
+    digest[6] = 0x70 | (digest[6] & 0x0F)
+    digest[8] = 0x80 | (digest[8] & 0x3F)
+    text = digest.hex()
+    return f"{text[:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:]}"
+
+
+def stable_input_ids(items: list[Any], *, key: str) -> list[Any]:
+    """`items` with each client-made id replaced by one its position fixes.
+
+    Not its content: the item that carries a pass's own task would then get an
+    id of its own, and the id comes before the text in the serialization. The
+    position keeps ids distinct within a request, and since Codex only appends
+    to the history it sends, an item keeps its id on every request of a pass.
+    No request field refers to an input item by this id: tool output pairs with
+    its call by `call_id`, which is left alone.
+    """
+    stable = []
+    for index, item in enumerate(items):
+        ident = item.get("id") if isinstance(item, dict) else None
+        found = CLIENT_ITEM_ID.fullmatch(ident) if isinstance(ident, str) else None
+        if found:
+            prefix = found.group(1)
+            item = {**item, "id": f"{prefix}_{derived_uuid('item', key, prefix, str(index))}"}
+        stable.append(item)
+    return stable
 # Priority processing is billed above the list prices the ceiling is estimated
 # from, so a request asking for it is a request whose cost this cannot bound.
 REFUSED_SERVICE_TIERS = frozenset({"priority", "scale"})
@@ -827,6 +877,10 @@ class _Handler(BaseHTTPRequestHandler):
             return body
         request = json.loads(body, object_pairs_hook=one_value_per_name)
         request["prompt_cache_key"] = key
+        for name in PER_PROCESS_FIELDS:
+            request.pop(name, None)
+        if isinstance(request.get("input"), list):
+            request["input"] = stable_input_ids(request["input"], key=key)
         try:
             forwarded = json.dumps(request, separators=(",", ":"), allow_nan=False).encode("ascii")
         except ValueError:
@@ -839,10 +893,21 @@ class _Handler(BaseHTTPRequestHandler):
         headers = [("authorization", self.upstream_authorization)]
         if self.upstream_account_id:
             headers.append((CHATGPT_ACCOUNT_HEADER, self.upstream_account_id))
+        key = self.policy.prompt_cache_key
+        session = derived_uuid("session", key) if key is not None else None
         for name in FORWARDED_REQUEST_HEADERS:
             value = self.headers.get(name)
-            if value is not None and len(value) <= MAX_FORWARDED_HEADER_BYTES:
-                headers.append((name, value))
+            if value is None or len(value) > MAX_FORWARDED_HEADER_BYTES:
+                continue
+            if session is not None:
+                if name in PER_PROCESS_HEADERS:
+                    continue
+                if name in SESSION_HEADERS:
+                    value = session
+                elif name == WINDOW_HEADER:
+                    # `<session>:<window number>`; the number is kept.
+                    value = f"{session}:{value.rpartition(':')[2]}"
+            headers.append((name, value))
         return headers
 
     def _forward(self, body: bytes) -> bool:

@@ -911,6 +911,13 @@ def step_schema_for_rubric(
     return schema
 
 
+def pass_schema(step: dict[str, Any], rubric: dict[str, Any]) -> dict[str, Any]:
+    """The schema one pass's result is validated against."""
+    if step["id"] == "synthesis":
+        return SYNTHESIS_SCHEMA
+    return step_schema_for_rubric(step, rubric.get("schema_version", CURRENT_RUBRIC_VERSION))
+
+
 def mandatory_reject_stop(
     result: dict[str, Any], step: dict[str, Any], rubric: dict[str, Any]
 ) -> bool:
@@ -6635,9 +6642,7 @@ def run_review(args: argparse.Namespace) -> int:
         result_schema = (
             stopped_synthesis_schema(rubric, passes)
             if skipped is not None and step["id"] == "synthesis"
-            else SYNTHESIS_SCHEMA
-            if step["id"] == "synthesis"
-            else step_schema_for_rubric(step, rubric.get("schema_version", CURRENT_RUBRIC_VERSION))
+            else pass_schema(step, rubric)
         )
         try:
             result, usage = engine_execution.execute(
@@ -6652,6 +6657,7 @@ def run_review(args: argparse.Namespace) -> int:
                 reasoning_effort=args.reasoning_effort,
                 libraries=(work / "libraries") if libraries else None,
                 prompt_cache_key=cache_key,
+                schema_in_prompt=True,
             )
         except engine_execution.EngineError as error:
             # ReviewerError is the CLI's single operational failure contract;
