@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from palomar_reviewer import broker, engine
+from palomar_reviewer import broker, cli, engine
 
 BROKER_CAPABILITY = "capability-for-one-pass"
 BROKER_SUMMARY = {"schema_version": 1, "requests": 2, "refusals": {}}
@@ -557,6 +557,75 @@ class EngineExecutionTests(unittest.TestCase):
         _result, seen = run('{"step":"metadata"}', schema_in_prompt=False)
         self.assertIn("--output-schema", seen["argv"])
         self.assertEqual(seen["prompt"], "review this")
+
+    def test_a_pass_with_its_schema_in_the_prompt_may_omit_only_unowned_scores(self):
+        step = {
+            "id": "proof_account",
+            "score_keys": ["proof_alignment"],
+        }
+        schema = cli.step_schema_for_rubric(step)
+        result = {
+            "step": "proof_account",
+            "outcome": "neutral",
+            "summary": "s",
+            "findings": [],
+            "scores": {key: None for key in cli.STEP_SCORE_KEYS},
+            "trust_level": None,
+            "sources_checked": ["README.md"],
+            "declarations_checked": [],
+            "codes_checked": [],
+            "internal_notes": [],
+        }
+        result["scores"]["proof_alignment"] = 4
+
+        def run(answer, *, schema_in_prompt=True):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                raw = root / "raw" / "step.txt"
+
+                def completed(argv, **kwargs):
+                    output = raw.parent / ".step.txt.engine-output"
+                    (output / "message.txt").write_text(json.dumps(answer), encoding="utf-8")
+                    return SimpleNamespace(stdout="")
+
+                with (
+                    mock.patch.object(
+                        engine,
+                        "isolated_command",
+                        side_effect=lambda _engine, argv, **_kwargs: argv,
+                    ),
+                    mock.patch.object(engine, "_run", side_effect=completed),
+                    fake_broker(),
+                ):
+                    return engine.execute(
+                        "review this",
+                        engine="codex",
+                        command=None,
+                        model="gpt-test",
+                        cwd=root,
+                        schema=schema,
+                        raw_path=raw,
+                        schema_in_prompt=schema_in_prompt,
+                    )[0]
+
+        self.assertEqual(run(result), result)
+        # The canary's failure: an unowned key left out is filled in as null.
+        dropped = {**result, "scores": dict(result["scores"])}
+        del dropped["scores"]["notability"]
+        self.assertEqual(run(dropped), result)
+        # A missing key the pass owns still fails validation.
+        unscored = {**result, "scores": dict(result["scores"])}
+        del unscored["scores"]["proof_alignment"]
+        with self.assertRaisesRegex(engine.EngineError, r"schema \(required\)"):
+            run(unscored)
+        # An unowned key given a score is still refused, not overwritten.
+        overreach = {**result, "scores": {**result["scores"], "notability": 3}}
+        with self.assertRaisesRegex(engine.EngineError, "schema"):
+            run(overreach)
+        # Without the schema in the prompt, structured output holds the model,
+        # and nothing is filled in.
+        with self.assertRaisesRegex(engine.EngineError, r"schema \(required\)"):
+            run(dropped, schema_in_prompt=False)
 
     def test_a_custom_command_is_not_given_the_schema_in_its_prompt(self):
         schema = {"type": "object", "required": ["step"], "properties": {"step": {}}}

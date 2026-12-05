@@ -1039,6 +1039,35 @@ def prompt_with_schema(prompt: str, schema: Mapping[str, Any]) -> str:
     )
 
 
+def with_unowned_scores(result: Any, schema: Mapping[str, Any]) -> Any:
+    """`result` with each score key its pass does not own filled in as null.
+
+    A pass that carries its schema in the prompt has no structured output to
+    hold the model to it, and the model can leave out a score key it was told
+    to set to null (a production canary's proof_account result omitted
+    `notability`). A key the schema requires and allows only as null carries no
+    judgment, so it is filled in here. A missing key the pass owns, and
+    anything else the schema requires, is left missing, so validation still
+    refuses it.
+    """
+    scores_schema = schema.get("properties", {}).get("scores")
+    if not (
+        isinstance(result, dict)
+        and isinstance(result.get("scores"), dict)
+        and isinstance(scores_schema, Mapping)
+    ):
+        return result
+    properties = scores_schema.get("properties", {})
+    unowned = [
+        key
+        for key in scores_schema.get("required", ())
+        if properties.get(key) == {"type": "null"} and key not in result["scores"]
+    ]
+    if not unowned:
+        return result
+    return {**result, "scores": {**result["scores"], **dict.fromkeys(unowned)}}
+
+
 def _execute(
     prompt: str,
     *,
@@ -1136,6 +1165,8 @@ def _execute(
         raise EngineError("review raw-output path became symbolic")
     raw_path.write_text(text, encoding="utf-8")
     result = parse_json(text)
+    if in_prompt:
+        result = with_unowned_scores(result, schema)
     try:
         jsonschema.validate(result, schema)
     except jsonschema.ValidationError as error:
