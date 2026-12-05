@@ -1394,12 +1394,26 @@ def star_registered_sources(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
-def _archive_get(endpoint: str, context: str) -> dict[str, Any] | None:
+def _archive_get(
+    endpoint: str, context: str, *, empty_is_absent: bool = False
+) -> dict[str, Any] | None:
+    """Read one archive endpoint, or None when GitHub says it is not there.
+
+    `empty_is_absent` is for Git data reads: GitHub answers those with 409
+    "Git Repository is empty" on a new archive repository before its first
+    preservation ref is pushed, and nothing is there yet to find.
+    """
     response = archive_api(endpoint, check=False)
     if response.returncode == 0:
         return _json_response(response, context)
     detail = f"{response.stderr}\n{response.stdout}"
     if "HTTP 404" in detail or "404 Not Found" in detail:
+        return None
+    if (
+        empty_is_absent
+        and _archive_read_statuses(response.stderr) == {409}
+        and "repository is empty" in detail.casefold()
+    ):
         return None
     raise ReviewerError(f"GitHub API failed while {context}: {detail.strip()[-1000:]}")
 
@@ -1554,32 +1568,64 @@ def _ensure_archive_actions_disabled(fork_repository: str, *, strict: bool) -> N
         )
 
 
-def _ensure_archive_fork(source_repository: str, network_root: str) -> tuple[str, bool]:
-    """Return the fork this network preserves into, and whether this run made it."""
+def archive_repository_description(network_root: str) -> str:
+    """The description that marks a plain archive repository as this network's copy."""
+    return f"Palomar archive copy of {network_root} (preserved commits only)"
+
+
+def _ensure_archive_repository(source_repository: str, network_root: str) -> tuple[str, bool, bool]:
+    """Return the repository this network preserves into, whether this run made
+    it, and whether it is a GitHub fork.
+
+    A new archive repository is a plain repository holding only the preserved
+    tags and the history reachable from them. A GitHub fork would copy every
+    branch of the source, unrelated work in progress included, and would keep
+    the whole fork network's objects reachable through the archive by SHA. The
+    forks earlier runs made stay in use, so the records that name them remain
+    valid; they are recognised by their fork network, and a plain repository by
+    the description this run gives it.
+    """
     name = archive_repository_name(network_root)
     expected = f"{ARCHIVE_OWNER}/{name}"
-    existing = _archive_get(f"repos/{expected}", f"checking archive fork {expected}")
+    description = archive_repository_description(network_root)
+    existing = _archive_get(f"repos/{expected}", f"checking archive repository {expected}")
     created = existing is None
     if existing is None:
         archive_api(
-            f"repos/{source_repository}/forks",
+            f"orgs/{ARCHIVE_OWNER}/repos",
             method="POST",
             body={
-                "organization": ARCHIVE_OWNER,
                 "name": name,
-                "default_branch_only": False,
+                "description": description,
+                "visibility": "public",
+                "has_issues": False,
+                "has_projects": False,
+                "has_wiki": False,
+                "has_discussions": False,
+                "auto_init": False,
             },
         )
         for _ in range(60):
-            existing = _archive_get(f"repos/{expected}", f"waiting for archive fork {expected}")
+            existing = _archive_get(
+                f"repos/{expected}", f"waiting for archive repository {expected}"
+            )
             if existing is not None:
                 break
             time.sleep(5)
         else:
-            raise ReviewerError(f"archive fork {expected} was not ready after five minutes")
-    if _network_root(existing).casefold() != network_root.casefold():
-        raise ReviewerError(f"archive repository collision: {expected} is in another fork network")
-    return str(existing.get("full_name") or expected), created
+            raise ReviewerError(f"archive repository {expected} was not ready after five minutes")
+    is_fork = existing.get("fork") is True
+    if is_fork:
+        if _network_root(existing).casefold() != network_root.casefold():
+            raise ReviewerError(
+                f"archive repository collision: {expected} is in another fork network"
+            )
+    elif str(existing.get("description") or "").casefold() != description.casefold():
+        raise ReviewerError(
+            f"archive repository collision: {expected} is not marked as the archive copy "
+            f"of {network_root}"
+        )
+    return str(existing.get("full_name") or expected), created, is_fork
 
 
 def _archive_ruleset_body() -> dict[str, Any]:
@@ -1718,7 +1764,21 @@ def _archive_ref_endpoint(fork_repository: str, ref: str) -> str:
     return f"repos/{fork_repository}/git/ref/{quote(ref.removeprefix('refs/'), safe='/')}"
 
 
-def _push_archive_ref(source_repository: str, commit: str, fork_repository: str, ref: str) -> None:
+def _push_archive_ref(
+    source_repository: str,
+    commit: str,
+    fork_repository: str,
+    ref: str,
+    *,
+    shallow: bool = True,
+) -> None:
+    """Push one commit to one preservation ref.
+
+    A fork already shares its network's history, so the commit alone is
+    enough. A plain archive repository is given the commit's full history,
+    because GitHub refuses a push whose history it cannot connect, and that
+    history is all it receives: no branch of the source comes with it.
+    """
     token = os.environ["PALOMAR_ARCHIVE_TOKEN"]
     authorization = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
     environment = os.environ.copy()
@@ -1738,7 +1798,7 @@ def _push_archive_ref(source_repository: str, commit: str, fork_repository: str,
         run(
             [
                 "git", "-c", "core.hooksPath=/dev/null", "-C", str(repository),
-                "fetch", "--quiet", "--depth=1",
+                "fetch", "--quiet", "--no-tags", *(["--depth=1"] if shallow else []),
                 f"https://github.com/{source_repository}.git", commit,
             ],
             env=environment,
@@ -1753,7 +1813,14 @@ def _push_archive_ref(source_repository: str, commit: str, fork_repository: str,
         )
 
 
-def _ensure_archive_ref(source_repository: str, commit: str, fork_repository: str, ref: str) -> None:
+def _ensure_archive_ref(
+    source_repository: str,
+    commit: str,
+    fork_repository: str,
+    ref: str,
+    *,
+    shallow: bool = True,
+) -> None:
     """Create and read back one preservation ref after an asynchronous fork.
 
     GitHub reports a newly created fork before every Git object and ref-writing
@@ -1770,6 +1837,7 @@ def _ensure_archive_ref(source_repository: str, commit: str, fork_repository: st
         existing = _archive_get(
             ref_endpoint,
             f"checking archive ref {fork_repository}:{ref}",
+            empty_is_absent=True,
         )
         if existing is not None:
             if (
@@ -1785,7 +1853,7 @@ def _ensure_archive_ref(source_repository: str, commit: str, fork_repository: st
             # commits already visible in two real forks, while an authenticated
             # Git push successfully created every other preservation ref and
             # also transfers an object that the fork does not yet contain.
-            _push_archive_ref(source_repository, commit, fork_repository, ref)
+            _push_archive_ref(source_repository, commit, fork_repository, ref, shallow=shallow)
         except ReviewerError as error:
             detail = str(error)
             if not any(
@@ -1798,10 +1866,12 @@ def _ensure_archive_ref(source_repository: str, commit: str, fork_repository: st
         verified_ref = _archive_get(
             ref_endpoint,
             f"verifying archive ref {fork_repository}:{ref}",
+            empty_is_absent=True,
         )
         verified_commit = _archive_get(
             commit_endpoint,
             f"verifying archived commit {fork_repository}@{commit}",
+            empty_is_absent=True,
         )
         if (
             verified_ref is not None
@@ -1833,7 +1903,7 @@ def prepare_preservation(
     def ref_for(commit: str) -> str:
         return f"refs/tags/palomar/{permanent_id}-v{version}/{commit}"
 
-    planned: list[dict[str, str]] = []
+    planned: list[dict[str, Any]] = []
     if dry_run:
         for repository, commit in sources:
             root = repository
@@ -1872,17 +1942,17 @@ def prepare_preservation(
             roots.setdefault(key, root)
             groups.setdefault(key, []).append((repository, commit, canonical_repository))
 
-        def prepare_group(key: str) -> list[dict[str, str]]:
+        def prepare_group(key: str) -> list[dict[str, Any]]:
             items = sorted(groups[key], key=lambda item: (item[0].casefold(), item[1]))
             # Repository endpoints redirect after a transfer or rename. GitHub
             # follows that redirect for reads, but does not follow a POST to
             # the old `/forks` endpoint. Fork the canonical name returned by
             # the metadata read while retaining the submitted name in the
             # public preservation receipt.
-            fork, created = _ensure_archive_fork(items[0][2], roots[key])
-            # Nothing below this line is undone by a later refusal: a fork this
-            # run just made still holds only upstream's commits, and one an
-            # earlier run made is untouched. So the fork answers for its own
+            fork, created, is_fork = _ensure_archive_repository(items[0][2], roots[key])
+            # Nothing below this line is undone by a later refusal: a repository
+            # this run just made is still empty, and one an earlier run made is
+            # untouched. So the repository answers for its own
             # Actions setting here, before a ruleset is written to it, before
             # the account demotes itself out of being able to ask, and before
             # the first submitted commit is pushed into it.
@@ -1899,6 +1969,7 @@ def prepare_preservation(
                         "commit": commit,
                         "fork_repository": fork,
                         "ref": ref,
+                        "archive_is_fork": is_fork,
                     }
                 )
             return result
@@ -1910,7 +1981,11 @@ def prepare_preservation(
 
     planned.sort(key=lambda item: (item["source_repository"].casefold(), item["commit"]))
     rows = [
-        {key: value for key, value in item.items() if key != "canonical_repository"}
+        {
+            key: value
+            for key, value in item.items()
+            if key not in ("canonical_repository", "archive_is_fork")
+        }
         for item in planned
     ]
     rows.sort(key=lambda item: (item["source_repository"].casefold(), item["commit"]))
@@ -1940,12 +2015,13 @@ def publish_preservation(plan: dict[str, Any]) -> None:
     if not isinstance(planned, list) or not planned:
         raise ReviewerError("source preservation plan is empty or malformed")
 
-    def publish(item: dict[str, str]) -> None:
+    def publish(item: dict[str, Any]) -> None:
         _ensure_archive_ref(
             item["canonical_repository"],
             item["commit"],
             item["fork_repository"],
             item["ref"],
+            shallow=item.get("archive_is_fork") is not False,
         )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
