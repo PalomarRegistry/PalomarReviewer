@@ -2675,6 +2675,29 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             for name in leading:
                 with self.subTest(earlier=earlier["id"], later=later["id"], evidence=name):
                     self.assertLess(prompts[later["id"]].index(f'"name": "{name}"'), common)
+        # The provider saves a prefix only at a breakpoint, so each pass marks
+        # where its text can depart from another's, and every pass after the
+        # first finds, among its own, one an earlier pass already wrote that
+        # reaches past the shared policy into the evidence.
+        written: set[str] = set()
+        for step in steps:
+            prompt = prompts[step["id"]]
+            breakpoints = cli.prompt_cache_breakpoints(prompt, layout)
+            with self.subTest(step=step["id"]):
+                self.assertLessEqual(len(breakpoints), 3)
+                self.assertEqual(list(breakpoints), sorted(set(breakpoints)))
+                self.assertEqual(breakpoints[0], prompt.index(cli.REVIEW_CONTEXT_HEADING))
+                self.assertLessEqual(breakpoints[-1], prompt.index(cli.PASS_PROMPT_HEADING))
+                if written:
+                    self.assertIn(prompt[: breakpoints[0]], written)
+                if written and step["id"] != "literature_notability":
+                    self.assertTrue(
+                        any(prompt[:offset] in written for offset in breakpoints[1:]),
+                        breakpoints,
+                    )
+            written.update(prompt[:offset] for offset in breakpoints)
+        self.assertEqual(cli.prompt_cache_breakpoints(prompts[steps[0]["id"]], None), ())
+        self.assertEqual(cli.prompt_cache_breakpoints("no headings here", layout), ())
 
     def test_later_passes_see_findings_but_not_private_audit_notes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -8565,6 +8588,7 @@ class RunReviewAccountingTests(unittest.TestCase):
                     policy_commit="a" * 40, model="gpt-5.6-sol"
                 ),
                 schema_in_prompt=True,
+                cache_breakpoints=(),
             )
             credential_backstop.assert_called_once_with(
                 {}, context="the synthesis review pass"
@@ -8631,6 +8655,7 @@ class RunReviewAccountingTests(unittest.TestCase):
                 libraries=None,
                 prompt_cache_key=engine_execution.prompt_cache_key(policy_commit="a" * 40, model=None),
                 schema_in_prompt=True,
+                cache_breakpoints=(),
             )
 
     def test_engine_identity_failure_keeps_the_cli_error_contract(self):

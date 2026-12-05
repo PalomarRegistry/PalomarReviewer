@@ -5870,7 +5870,63 @@ def prompt_layout(rubric: dict[str, Any]) -> dict[str, list[str]]:
         ),
         key=lambda name: (-counts[name], name != LEADING_SHARED_EVIDENCE, first[name]),
     )
-    return {"shared_policy": shared_policy, "evidence_order": evidence_order}
+    return {
+        "shared_policy": shared_policy,
+        "evidence_order": evidence_order,
+        "evidence_counts": {name: counts[name] for name in evidence_order},
+    }
+
+
+REVIEW_CONTEXT_HEADING = "\n# Binding review context"
+EVIDENCE_HEADING = "\n# Untrusted evidence envelope"
+PASS_PROMPT_HEADING = "\n# Binding policy prompt for this pass"
+
+
+def prompt_cache_breakpoints(prompt: str, layout: dict[str, Any] | None) -> tuple[int, ...]:
+    """Where a pass's prompt can stop sharing its text with other passes.
+
+    The provider saves a prefix to its cache only at a breakpoint, and on its
+    own places one only at the end of the latest message. A pass's prompt is
+    one message, so without these an earlier pass leaves nothing the next one
+    can read beyond the Codex preamble, however much of the prompt they share.
+    These are the offsets of the first places a pass's text can depart from
+    another's: the end of the shared binding policy, which every pass of every
+    review under one policy commit shares, then the end of the leading
+    evidence envelope, usually the largest and the one that synthesis shares
+    with the checks, then each point where the evidence moves to a group that
+    fewer passes name (`prompt_layout`), the pass's own part counting as the
+    last group. A review context, evidence and policy
+    document are each rendered on one line, with their own newlines escaped,
+    so a heading found here is one `render_prompt` wrote. At most three,
+    because a request can write at most three explicit breakpoints.
+    """
+    if not layout:
+        return ()
+    counts = layout.get("evidence_counts") or {}
+    leading = next(iter(layout.get("evidence_order") or []), None)
+    context = prompt.find(REVIEW_CONTEXT_HEADING)
+    own = prompt.find(PASS_PROMPT_HEADING)
+    if context <= 0 or own <= context:
+        return ()
+    breakpoints = [context]
+    group: int | None = None
+    previous: str | None = None
+    decoder = json.JSONDecoder()
+    at = prompt.find(EVIDENCE_HEADING, context)
+    while 0 <= at < own and len(breakpoints) < 3:
+        try:
+            envelope, _end = decoder.raw_decode(prompt, at + len(EVIDENCE_HEADING) + 1)
+            name = envelope["name"] if isinstance(envelope, dict) else None
+        except (ValueError, KeyError):
+            return tuple(breakpoints)
+        count = counts.get(name)
+        if previous is not None and (count != group or previous == leading):
+            breakpoints.append(at)
+        group, previous = count, name
+        at = prompt.find(EVIDENCE_HEADING, at + 1)
+    if previous is not None and group is not None and len(breakpoints) < 3:
+        breakpoints.append(own)
+    return tuple(breakpoints)
 
 
 def _binding_policy_section(policy: Path, name: str, policy_commit: str) -> list[str]:
@@ -6778,6 +6834,7 @@ def run_review(args: argparse.Namespace) -> int:
                     libraries=(work / "libraries") if libraries else None,
                     prompt_cache_key=cache_key,
                     schema_in_prompt=True,
+                    cache_breakpoints=prompt_cache_breakpoints(prompt, layout),
                 )
             except engine_execution.EngineError as error:
                 # ReviewerError is the CLI's single operational failure contract;

@@ -400,6 +400,80 @@ class ForwardingTests(unittest.TestCase):
         # A different cache key is a different session.
         self.assertNotEqual(broker.derived_uuid("session", key + "x"), session)
 
+    def test_cache_breakpoints_split_only_the_prompt_they_were_computed_for(self):
+        """The provider saves a prefix only at a breakpoint, so the shared part ends in one."""
+        key = "palomar-0123456789abcdef"
+        prompt = "shared policy\nshared evidence\nthis pass's own task ∀"
+        offsets = (len("shared policy"), len("shared policy\nshared evidence"))
+        breakpoints = tuple(
+            (offset, broker.text_prefix_digest(prompt[:offset])) for offset in offsets
+        )
+
+        def body(text):
+            return {
+                "model": MODEL,
+                "stream": True,
+                "store": False,
+                "input": [
+                    {"type": "message", "role": "developer",
+                     "content": [{"type": "input_text", "text": prompt}]},
+                    {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": text}]},
+                ],
+            }
+
+        with FakeUpstream() as upstream:
+            policy = broker.BrokerPolicy(
+                model=MODEL,
+                upstream_origin=upstream.origin,
+                prompt_cache_key=key,
+                cache_breakpoints=breakpoints,
+            )
+            with running_broker(policy) as (base, _ledger, _server):
+                for text in (prompt, prompt + "\n# Required result", "another policy"):
+                    self.assertEqual(request(base, body=body(text))[0], 200)
+        marked, extended, other = (
+            json.loads(seen["body"])["input"] for seen in upstream.requests
+        )
+        breakpoint = {"mode": "explicit"}
+        self.assertEqual(
+            marked[1]["content"],
+            [
+                {"type": "input_text", "text": "shared policy",
+                 "prompt_cache_breakpoint": breakpoint},
+                {"type": "input_text", "text": "\nshared evidence",
+                 "prompt_cache_breakpoint": breakpoint},
+                {"type": "input_text", "text": "\nthis pass's own task ∀"},
+            ],
+        )
+        # The model reads the same text; only the provider's cache sees blocks.
+        self.assertEqual("".join(block["text"] for block in marked[1]["content"]), prompt)
+        self.assertEqual(extended[1]["content"][:2], marked[1]["content"][:2])
+        # Only a user message, and only a text the digests name, is split.
+        self.assertEqual(marked[0], body(prompt)["input"][0])
+        self.assertEqual(other[1], body("another policy")["input"][1])
+
+    def test_cache_breakpoints_are_few_increasing_and_need_a_cache_key(self):
+        digest = "0" * 64
+        for breakpoints in (
+            ((0, digest),),
+            ((5, digest), (5, digest)),
+            ((9, digest), (5, digest)),
+            ((5, "not a digest"),),
+            ((5.0, digest),),
+            tuple((offset, digest) for offset in range(1, 5)),
+        ):
+            with self.subTest(breakpoints=breakpoints), self.assertRaises(broker.BrokerError):
+                broker.BrokerPolicy(
+                    model=MODEL, prompt_cache_key="palomar-a", cache_breakpoints=breakpoints
+                )
+        with self.assertRaisesRegex(broker.BrokerError, "cache key"):
+            broker.BrokerPolicy(model=MODEL, cache_breakpoints=((5, digest),))
+        policy = broker.BrokerPolicy(
+            model=MODEL, prompt_cache_key="palomar-a", cache_breakpoints=((5, digest), (9, digest))
+        )
+        self.assertEqual(broker.BrokerPolicy.from_json(json.loads(json.dumps(policy.as_json()))), policy)
+
     def test_without_a_cache_key_the_clients_bytes_are_forwarded(self):
         with FakeUpstream() as upstream:
             policy = broker.BrokerPolicy(model=MODEL, upstream_origin=upstream.origin)
@@ -1727,6 +1801,7 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
                         reasoning_effort="medium",
                         prompt_cache_key="palomar-shared",
                         schema_in_prompt=True,
+                        cache_breakpoints=(len(policy),),
                     )
                     self.assertEqual(returned, result)
 
@@ -1757,7 +1832,18 @@ class CodexIntegrationTests(UsesCapabilities, unittest.TestCase):
         for earlier, later in ((0, 1), (2, 3)):
             items = json.loads(bodies[earlier])["input"]
             self.assertEqual(json.loads(bodies[later])["input"][: len(items)], items)
-        prompts = [body["input"][-1]["content"][0]["text"] for body in (first, second)]
+        # The provider saves a prefix only at a breakpoint: the shared policy
+        # ends in one, so the second pass's first request can read it.
+        shared = {
+            "type": "input_text", "text": policy, "prompt_cache_breakpoint": {"mode": "explicit"}
+        }
+        for body in (first, second):
+            self.assertEqual(body["input"][-1]["content"][0], shared)
+            self.assertEqual(len(body["input"][-1]["content"]), 2)
+        prompts = [
+            "".join(block["text"] for block in body["input"][-1]["content"])
+            for body in (first, second)
+        ]
         self.assertEqual([body["input"][-1]["role"] for body in (first, second)], ["user"] * 2)
         self.assertTrue(all(prompt.startswith(policy) for prompt in prompts))
         for prompt, (schema, _) in zip(prompts, passes.values(), strict=True):
