@@ -790,12 +790,15 @@ owns rubric prompts and orchestration and checks every returned pass with the
 credential-output backstop before that pass can enter another prompt or leave
 the review workspace.
 
-An outcome-permitting literature check must be able to verify important sources
-and search for obvious prior formalizations. Only the configured Claude
-literature pass currently has explicit web research tools. This runner never
-enables Codex web search and ignores user configuration that could enable it.
-Codex, and any custom command without equivalent research access, therefore
-must not award a literature score above the policy's verification ceiling.
+The production Codex engine reviews offline, by design, so that a confidential
+submission never reaches a search provider: this runner never enables Codex web
+search and ignores user configuration that could enable it, the namespace's
+network has nothing but loopback, and the broker refuses provider-hosted tools.
+Its literature check therefore retrieves no external source. The `literature`
+score is the model's assessment from the evidence supplied and its own
+knowledge; no literature search is performed, and no ceiling limits that score.
+Only the Claude literature pass, which is not a production engine, has web
+research tools.
 
 Every engine is additionally launched inside a fail-closed Bubblewrap namespace.
 The namespace exposes the submission at `/workspace`, a dedicated output
