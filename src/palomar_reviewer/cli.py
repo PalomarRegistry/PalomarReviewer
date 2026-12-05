@@ -202,6 +202,17 @@ REVIEW_SCHEMA_VERSION = 3
 REVIEW_OUTCOMES = ("neutral", "revision_required", "rejected")
 REGISTRY_CORRECTION_SCHEMA_VERSION = 1
 REGISTRY_CORRECTION_KIND = "registry-metadata-correction"
+# The fields a Registry correction may change, as the Server and the database name them.
+REGISTRY_CORRECTION_FIELDS = (
+    "title",
+    "abstract",
+    "authors",
+    "classification.arxiv",
+    "classification.msc2020",
+    "provenance.responsible_maintainers",
+    "provenance.mathematical_sources",
+    "provenance.related_formalizations",
+)
 LEGACY_CHECK_OUTCOMES = {"pass": "neutral", "warn": "warning", "fail": "failure"}
 
 SCORE_SCHEMA = {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 5}, {"type": "null"}]}
@@ -827,6 +838,8 @@ def validate_rubric(rubric: dict[str, Any]) -> None:
         owners.update({key: step for key in score_keys})
     if len(owned) != len(set(owned)) or not set(SYNTHESIS_SCORE_KEYS) <= set(owned):
         raise ReviewerError("rubric score ownership is duplicate or incomplete")
+    if not isinstance(rubric.get("stop_after_mandatory_reject", False), bool):
+        raise ReviewerError("rubric stop_after_mandatory_reject must be a boolean")
     if any(not owners[key].get("required") for key in SYNTHESIS_SCORE_KEYS):
         raise ReviewerError("every registry score must be owned by a required pass")
 
@@ -904,6 +917,83 @@ def pass_schema(step: dict[str, Any], rubric: dict[str, Any]) -> dict[str, Any]:
     if step["id"] == "synthesis":
         return SYNTHESIS_SCHEMA
     return step_schema_for_rubric(step, rubric.get("schema_version", CURRENT_RUBRIC_VERSION))
+
+
+def mandatory_reject_stop(
+    result: dict[str, Any], step: dict[str, Any], rubric: dict[str, Any]
+) -> bool:
+    """Whether this check's result ends the review before the remaining checks.
+
+    Only when the rubric asks for it, and only for a score the rubric makes a
+    mandatory reject below its minimum: such a review is rejected whatever
+    the remaining checks find, so running them buys feedback on a submission
+    that cannot be registered at a cost that is never recovered.
+    """
+    if rubric.get("stop_after_mandatory_reject") is not True:
+        return False
+    minimum = rubric.get("minimum_score")
+    scores = result.get("scores") or {}
+    owned = step.get("score_keys") or []
+    return any(
+        key in owned
+        and isinstance(scores.get(key), int)
+        and not isinstance(scores.get(key), bool)
+        and scores[key] < minimum
+        for key in rubric.get("mandatory_reject_below_minimum", [])
+    )
+
+
+def stopped_synthesis_schema(
+    rubric: dict[str, Any], passes: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The synthesis schema for a review that stopped after a mandatory reject.
+
+    The outcome can only be a rejection, and every registry score whose owning
+    check did not run is null rather than something synthesis made up.
+    """
+    schema = copy.deepcopy(SYNTHESIS_SCHEMA)
+    schema["properties"]["outcome"] = {"enum": ["rejected"]}
+    ran = {result["step"] for result in passes}
+    owners = {
+        key: step["id"]
+        for step in rubric["steps"]
+        if step["id"] != "synthesis"
+        for key in step["score_keys"]
+    }
+    for key in SYNTHESIS_SCORE_KEYS:
+        if owners[key] not in ran:
+            schema["properties"]["scores"]["properties"][key] = {"type": "null"}
+    return schema
+
+
+def stopped_review_skips(
+    passes: list[dict[str, Any]], rubric: dict[str, Any]
+) -> list[str] | None:
+    """The checks a stopped review left out, or None for a review that ran them all.
+
+    Recognised from the rubric and the recorded checks alone: the recorded
+    checks are an unbroken prefix of the rubric's order, the last of them sets
+    a mandatory-reject score below the minimum, and every check after it is
+    missing. Anything else missing is an incomplete review, not a stopped one.
+    """
+    if rubric.get("stop_after_mandatory_reject") is not True or not passes:
+        return None
+    steps = [step for step in rubric["steps"] if step["id"] != "synthesis"]
+    by_id = {step["id"]: step for step in steps}
+    last = passes[-1]
+    if last.get("step") not in by_id or not mandatory_reject_stop(last, by_id[last["step"]], rubric):
+        return None
+    order = [step["id"] for step in steps]
+    cut = order.index(last["step"]) + 1
+    ran = [result.get("step") for result in passes]
+    expected = [
+        step_id
+        for step_id in order[:cut]
+        if step_id in ran or by_id[step_id].get("required")
+    ]
+    if ran != expected:
+        return None
+    return order[cut:]
 
 
 def check_outcome(result: dict[str, Any]) -> Any:
@@ -5795,6 +5885,7 @@ def render_prompt(
     previous: list[dict[str, Any]],
     policy_commit: str,
     layout: dict[str, list[str]] | None = None,
+    skipped: list[str] | None = None,
 ) -> str:
     """One pass's prompt: shared binding policy, review context, evidence, then the pass.
 
@@ -5933,6 +6024,21 @@ def render_prompt(
         if name not in shared_policy:
             sections.extend(_binding_policy_section(policy, name, policy_commit))
     sections.extend(["", base])
+    if skipped:
+        stopped_by = previous[-1]["step"] if previous else "an earlier check"
+        not_run = ", ".join(f"`{name}`" for name in skipped)
+        sections.extend(
+            [
+                "\n# Review stopped early",
+                (
+                    f"The `{stopped_by}` check set a mandatory-reject score below the rubric "
+                    f"minimum, so the review stopped there and these checks were not run: "
+                    f"{not_run}. The outcome must be `rejected`. Set the registry scores those "
+                    "checks own to null, and do not state or imply any conclusion about what "
+                    "they would have examined."
+                ),
+            ]
+        )
     if step.get("score_keys"):
         owned = ", ".join(step["score_keys"])
         sections.extend(
@@ -6162,7 +6268,10 @@ def pass_scores(passes: list[dict[str, Any]], rubric: dict[str, Any]) -> dict[st
     owners = {
         key: step["id"] for step in rubric["steps"] if step["id"] != "synthesis" for key in step["score_keys"]
     }
-    return {key: by_step[owners[key]]["scores"][key] for key in SYNTHESIS_SCORE_KEYS}
+    return {
+        key: by_step[owners[key]]["scores"][key] if owners[key] in by_step else None
+        for key in SYNTHESIS_SCORE_KEYS
+    }
 
 
 def _validate_legacy_synthesis_policy(
@@ -6260,6 +6369,14 @@ def validate_synthesis_policy(
     }
     by_step = {result["step"]: result for result in passes}
     missing = required_steps - by_step.keys()
+    skipped = stopped_review_skips(passes, rubric)
+    if skipped is not None:
+        # A review that stopped after a mandatory reject: what is missing is
+        # exactly what came after the check that stopped it, and nothing can
+        # be concluded from it but a rejection.
+        missing -= set(skipped)
+        if synthesis["outcome"] != "rejected":
+            raise ReviewerError("a review that stopped after a mandatory reject must be rejected")
     if missing:
         raise ReviewerError(f"review is missing required passes: {', '.join(sorted(missing))}")
 
@@ -6329,7 +6446,7 @@ def validate_synthesis_policy(
                 )
     fundamental: list[tuple[str, int, str]] = []
     for key in mandatory_reject:
-        if evidence_scores[key] >= minimum:
+        if evidence_scores[key] is None or evidence_scores[key] >= minimum:
             continue
         owner = next(
             step["id"] for step in rubric["steps"] if step["id"] != "synthesis" and key in step["score_keys"]
@@ -6604,7 +6721,11 @@ def run_review(args: argparse.Namespace) -> int:
         load_review_checkpoint(work, args.submission, resume_binding) if resuming else {}
     )
     completed: list[dict[str, Any]] = []
+    # Set once a check makes the rejection certain; see `mandatory_reject_stop`.
+    skipped: list[str] | None = None
     for step in rubric["steps"]:
+        if skipped is not None and step["id"] != "synthesis":
+            continue
         if step["id"] == "proof_account" and not has_proof_account(work / "source", mechanical):
             continue
         prompt = render_prompt(
@@ -6615,13 +6736,21 @@ def run_review(args: argparse.Namespace) -> int:
             previous=passes,
             policy_commit=policy_commit,
             layout=layout,
+            skipped=skipped if step["id"] == "synthesis" else None,
         )
         prompt_path = work / "prompts" / f"{step['id']}.md"
         prompt_path.parent.mkdir(parents=True, exist_ok=True)
         prompt_path.write_text(prompt, encoding="utf-8")
-        result_schema = pass_schema(step, rubric)
+        result_schema = (
+            stopped_synthesis_schema(rubric, passes)
+            if skipped is not None and step["id"] == "synthesis"
+            else pass_schema(step, rubric)
+        )
+        # What the engine is sent, wrapper text included, so that a reviewer
+        # release that changes how a pass is asked never reuses an old answer.
+        request = engine_execution.prompt_with_schema(prompt, result_schema)
         reused = (
-            review_resume.reusable(saved_passes, step["id"], prompt=prompt, schema=result_schema)
+            review_resume.reusable(saved_passes, step["id"], prompt=request, schema=result_schema)
             if step["id"] != "synthesis"
             else None
         )
@@ -6667,11 +6796,18 @@ def run_review(args: argparse.Namespace) -> int:
             if resuming:
                 # Local until a failure asks `save_review_checkpoint` to keep it.
                 completed.append(review_resume.entry(
-                    step["id"], prompt=prompt, schema=result_schema, result=result, usage=usage,
+                    step["id"], prompt=request, schema=result_schema, result=result, usage=usage,
                 ))
                 write_json(local_checkpoint, review_resume.document(
                     args.submission, bound=resume_binding, passes=completed, saved_at="",
                 ))
+            if mandatory_reject_stop(result, step, rubric):
+                skipped = stopped_review_skips(passes, rubric) or []
+                print(
+                    f"{step['id']} set a mandatory-reject score below the minimum; "
+                    "skipping the remaining checks.",
+                    file=sys.stderr,
+                )
     if synthesis is None:
         raise ReviewerError("rubric did not produce a synthesis result")
     accounting = usage_accounting.review_spend(
@@ -7203,6 +7339,86 @@ def registry_record(
     return record
 
 
+def _person_identity(person: Any) -> tuple[Any, Any, Any] | None:
+    if not isinstance(person, dict):
+        return None
+    return (person.get("name"), person.get("github"), person.get("orcid"))
+
+
+def corrected_metadata(
+    metadata: dict[str, Any],
+    baseline: dict[str, Any],
+    changed_fields: list[str],
+    receipts: dict[str, str],
+) -> dict[str, Any]:
+    """The correction's metadata, with the baseline's bytes wherever it is unchanged.
+
+    The Server's delta compares people by name, GitHub login and ORCID iD only,
+    and the database compares the whole record. A field outside `changed_fields`
+    is therefore the baseline's value exactly, and a person carried over unchanged
+    inside a corrected list keeps the baseline's ORCID check time. Only a person
+    the correction adds or alters takes this run's receipt, so a fresh ORCID check
+    never shows up as an undeclared change.
+    """
+    effective = copy.deepcopy(metadata)
+    baseline_provenance = baseline.get("provenance", {})
+    for field in changed_fields:
+        if field not in REGISTRY_CORRECTION_FIELDS:
+            raise ReviewerError(f"registry correction names an unknown field {field!r}")
+    if "title" not in changed_fields:
+        effective["title"] = baseline["title"]
+    if "abstract" not in changed_fields:
+        effective["abstract"] = baseline["abstract"]
+    if "authors" not in changed_fields:
+        effective["authors"] = copy.deepcopy(baseline["authors"])
+    for key in ("arxiv", "msc2020"):
+        if f"classification.{key}" not in changed_fields:
+            effective["classification"][key] = copy.deepcopy(baseline["classification"][key])
+    for key in (
+        "responsible_maintainers", "mathematical_sources", "related_formalizations"
+    ):
+        if f"provenance.{key}" not in changed_fields:
+            effective["provenance"][key] = copy.deepcopy(baseline_provenance[key])
+
+    checked: dict[tuple[Any, Any, Any], str] = {}
+    baseline_people = [
+        *baseline.get("authors", []),
+        *baseline_provenance.get("responsible_maintainers", []),
+        *(
+            person
+            for source in baseline_provenance.get("mathematical_sources", [])
+            if isinstance(source, dict)
+            for person in source.get("authors", [])
+        ),
+    ]
+    for person in baseline_people:
+        identity = _person_identity(person)
+        if identity is not None and person.get("orcid_record_checked_at"):
+            checked.setdefault(identity, person["orcid_record_checked_at"])
+
+    def check(people: Any) -> None:
+        if not isinstance(people, list):
+            return
+        for person in people:
+            if not isinstance(person, dict) or not person.get("orcid"):
+                continue
+            earlier = checked.get(_person_identity(person))
+            if earlier is not None:
+                person["orcid_record_checked_at"] = earlier
+            else:
+                checked_people([person], receipts)
+
+    if "authors" in changed_fields:
+        check(effective["authors"])
+    if "provenance.responsible_maintainers" in changed_fields:
+        check(effective["provenance"]["responsible_maintainers"])
+    if "provenance.mathematical_sources" in changed_fields:
+        for source in effective["provenance"]["mathematical_sources"]:
+            if isinstance(source, dict):
+                check(source.get("authors", []))
+    return effective
+
+
 def registry_correction_record(
     *,
     state: dict[str, Any],
@@ -7248,12 +7464,12 @@ def registry_correction_record(
     # A correction keeps its baseline's verification and render provenance, so
     # its contract follows the baseline's generation, not the new report's.
     corrected_schema = 5 if baseline.get("schema_version") == 5 else 4
-    effective = copy.deepcopy(correction["metadata"])
-    receipts = orcid_receipts(mechanical)
-    checked_people(effective["authors"], receipts)
-    checked_people(effective["provenance"]["responsible_maintainers"], receipts)
-    for source in effective["provenance"]["mathematical_sources"]:
-        checked_people(source.get("authors", []), receipts)
+    effective = corrected_metadata(
+        correction["metadata"],
+        baseline,
+        correction["changed_fields"],
+        orcid_receipts(mechanical),
+    )
     record.update(
         {
             "schema_version": corrected_schema,

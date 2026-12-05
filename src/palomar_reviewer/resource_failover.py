@@ -8,11 +8,12 @@ NAMESPACE_PROFILES = {
     "palomar-namespace-16x32-v1": "nscloud-ubuntu-24.04-amd64-16x32-with-features",
     "palomar-namespace-32x64-v1": "nscloud-ubuntu-24.04-amd64-32x64-with-features",
 }
-# A hand-launched runner (PalomarSubmission ops/aws-runner) whose only label is
-# its profile id. Its failures are attested only under the operator execution
+# A hand-provided runner (PalomarSubmission ops/aws-runner, ops/baif-runner)
+# whose only label is its profile id. Its failures are attested only under the operator execution
 # that chose it, and Server never escalates from it automatically.
 OPERATOR_PROFILES = {
     "palomar-aws-r7i-16xlarge-v1": "palomar-aws-r7i-16xlarge-v1",
+    "palomar-baif-c8a-48xlarge-v1": "palomar-baif-c8a-48xlarge-v1",
 }
 
 

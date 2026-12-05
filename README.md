@@ -278,7 +278,7 @@ Preview the queue without changing anything:
 
 ```bash
 palomar-review list
-palomar-review run --submission a1b2c3d4e5f6 --engine codex --model gpt-6-sol
+palomar-review run --submission a1b2c3d4e5f6 --engine codex --model gpt-6.2-sol
 palomar-review notify-operator-alerts
 ```
 
@@ -386,7 +386,7 @@ when the synthesis identifies a specific, realistically correctable gap.
 Deliver that exact review to the submitter:
 
 ```bash
-palomar-review run --submission a1b2c3d4e5f6 --engine codex --model gpt-6-sol --apply
+palomar-review run --submission a1b2c3d4e5f6 --engine codex --model gpt-6.2-sol --apply
 ```
 
 `--apply` never reruns the model. It loads the existing dry-run `review.json`,
@@ -418,12 +418,13 @@ measurement time explicitly and owns persistence of the assembled accounting;
 `palomar_reviewer.engine` derives the durable engine identity, collects the raw
 events, and hands them to that pure accounting boundary.
 
-Production uses `codex:gpt-6-sol`. At the standard short-context list prices,
-ordinary input is $2.00/M tokens, cached input is $0.20/M, cache-write input
-is $2.50/M, and output is $10.00/M. A request with more than 272,000
+Production uses `codex:gpt-6.2-sol`. At the standard short-context list prices,
+ordinary input is $2.00/M tokens, cached input is $0.10/M, cache-write input
+is $2.50/M, and output is $10.00/M. Reviews recorded under `codex:gpt-6-sol`
+keep that identity and its prices, which differ only in cached input ($0.20/M). A request with more than 272,000
 input tokens is charged at 2 times input and 1.5 times output, and that threshold
 applies to each model request—not to the completed-turn aggregate. See the
-[official GPT-6 Sol model page](https://developers.openai.com/api/docs/models/gpt-6-sol).
+[official pricing page](https://developers.openai.com/api/docs/pricing).
 
 When a valid turn aggregate has at most 272,000 total input tokens, every
 constituent request is necessarily below the long-context threshold. The
@@ -827,7 +828,7 @@ field twice, which two parsers could read two ways; priority processing; a
 continued or provider-stored conversation; a
 provider-hosted tool, which is how a namespace process would buy itself the web
 research the policy says these passes do not have. Tool definitions are checked
-wherever the request carries them: pinned Codex sends `gpt-6-sol` requests in
+wherever the request carries them: pinned Codex sends `gpt-6.2-sol` requests in
 the Responses Lite shape, with no `tools` field and its tools grouped into
 namespaces in an `additional_tools` input item, so every tool list in the
 input, and every namespace inside one, must hold only client-run function and
@@ -874,17 +875,20 @@ And a pass refuses to start against a Codex other than the pinned release,
 because the route, headers and request shape the broker enforces were read off
 that release and are proven against it.
 
-Pinned Codex carries its own catalog entry for `gpt-6-sol`, and the runner
-keeps two of that entry's defaults and overrides three. It keeps Code Mode,
+Pinned Codex carries its own catalog entry for `gpt-6.2-sol`, and the runner
+keeps two of that entry's defaults and overrides four. It keeps Code Mode,
 where the model's one tool is a JavaScript `exec` that calls the shell inside
 the namespace, and Responses Lite. It turns off multi-agent v2 with
 `agents.enabled=false`, because `spawn_agent` would start more model sessions
 behind the same per-pass ceilings for work no rubric pass asks for; asks for no
 reasoning summary; and asks for medium verbosity rather than the catalog's low,
 which is the provider default reviews were written at before the catalog entry
-existed. The catalog's default service tier is priority, which the broker
-refuses; Codex sends a service tier only when configuration names one, and this
-runner names none.
+existed. It also caps the context window at 272,000 tokens, where the catalog
+says 500,000: a request with more input than that is billed at the long-context
+rate in full, so Codex compacts the conversation before it gets there, as it
+already did for `gpt-6-sol`, whose own entry says 272,000. Priority processing
+is refused by the broker; Codex sends a service tier only when configuration
+names one, and this runner names none.
 
 What this buys: a prompt injection that talks the model into reading and
 transmitting everything it can reach comes away with a capability that only a
@@ -894,7 +898,7 @@ own reaper is PID 1 inside the namespace and `/proc/1/environ` there is
 whatever it was started with; `--clearenv` answers a different question. What it does not
 buy: this is not network isolation. The namespace still shares the runner's
 network, because the Codex transport has to reach the broker. It covers the
-`codex:gpt-6-sol` launch path and no other provider; the Claude engine's own
+`codex:gpt-6.2-sol` launch path and no other provider; the Claude engine's own
 login is still bound into its namespace, which is why that engine is not a
 production engine. The output credential check remains as a backstop for the
 cases the broker does not cover, and it catches a key copied out in plain text
@@ -912,7 +916,7 @@ or when `PALOMAR_OPENAI_UPSTREAM_KEY` is set as well:
 
 ```bash
 PALOMAR_LOCAL_CHATGPT_AUTH_FILE=~/.codex/auth.json \
-  palomar-review run --submission a1b2c3d4e5f6 --engine codex --model gpt-6-sol \
+  palomar-review run --submission a1b2c3d4e5f6 --engine codex --model gpt-6.2-sol \
   --reasoning-effort medium
 ```
 
@@ -927,7 +931,7 @@ and never used, so a token with less than three hours left is refused rather
 than renewed: let the operator's own Codex renew it. The broker summary in
 `spend.json` records `upstream: chatgpt-codex-backend`, and its `estimated_usd`
 is only the API list-price estimate the ceilings use; the plan was billed, not
-the API. `reviewer_models` stays `codex:gpt-6-sol`, because the engine and model
+the API. `reviewer_models` stays `codex:gpt-6.2-sol`, because the engine and model
 are the same.
 
 The reviewer is told the repository, commit, authorization, update intent and

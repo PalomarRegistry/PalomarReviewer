@@ -79,7 +79,10 @@ class ResumeBindingTests(unittest.TestCase):
 class ResumeRunReviewTests(unittest.TestCase):
     rubric = {"steps": [{"id": "metadata"}, {"id": "literature_notability"}, {"id": "synthesis"}]}
 
-    def run_review(self, directory, *, execute, saved=None, prompts=None, resume=True):
+    def run_review(
+        self, directory, *, execute, saved=None, prompts=None, resume=True, rubric=None,
+        wrapper=None,
+    ):
         args = SimpleNamespace(
             submission=SUBMISSION, work_dir=directory, apply=False, policy_ref=None,
             engine="codex", model="gpt-5.6-sol", command=None, reasoning_effort="medium",
@@ -90,14 +93,24 @@ class ResumeRunReviewTests(unittest.TestCase):
         work.mkdir(exist_ok=True)
         (work / "mechanical-report-url").write_text("https://example.test/report\n")
         prompts = prompts or {}
+        # Python allows only twenty context managers in one statement.
+        requests = contextlib.ExitStack()
+        requests.enter_context(mock.patch.object(
+            cli, "stopped_synthesis_schema", return_value={"type": "object", "stopped": True},
+        ))
+        requests.enter_context(mock.patch.object(
+            engine_execution, "prompt_with_schema",
+            side_effect=wrapper or (lambda prompt, schema: f"{prompt}\n{json.dumps(schema)}"),
+        ))
         with (
+            requests,
             mock.patch.object(
                 cli, "prepare_workspace",
                 return_value=(work, {"id": SUBMISSION}, MECHANICAL, POLICY),
             ),
             mock.patch.object(cli, "ensure_challenge_renderable"),
             mock.patch.object(cli, "materialize_challenge_libraries", return_value=[]),
-            mock.patch.object(cli, "load_json", side_effect=[self.rubric, {}]),
+            mock.patch.object(cli, "load_json", side_effect=[rubric or self.rubric, {}]),
             mock.patch.object(cli, "validate_current_review_contract"),
             mock.patch.object(cli, "prompt_layout", return_value=None),
             mock.patch.object(
@@ -121,15 +134,18 @@ class ResumeRunReviewTests(unittest.TestCase):
                 cli.run_review(args)
             finally:
                 calls = [call.args[0] for call in engine.call_args_list]
+                self.schemas = [call.kwargs["schema"] for call in engine.call_args_list]
         return work, calls
 
     @staticmethod
-    def engine(fail_on=None):
+    def engine(fail_on=None, scores=None):
         def execute(prompt, **_):
             step = prompt.removeprefix("prompt ").splitlines()[0]
             if step == fail_on:
                 raise engine_execution.EngineError("provider failed")
-            return ({} if step == "synthesis" else {"step": step, "findings": []}), USAGE
+            if step == "synthesis":
+                return {}, USAGE
+            return {"step": step, "findings": [], "scores": (scores or {}).get(step, {})}, USAGE
         return execute
 
     def keep(self, directory):
@@ -171,6 +187,84 @@ class ResumeRunReviewTests(unittest.TestCase):
             )
             self.assertNotIn("prompt metadata", calls)
             self.assertIn("prompt metadata\nchanged context", calls)
+
+    def test_a_changed_request_wrapper_reruns_the_pass(self):
+        # The text a reviewer release wraps around a pass's prompt is part of
+        # what the engine answered, so changing it is a changed prompt.
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ReviewerError):
+                self.run_review(directory, execute=self.engine(fail_on="literature_notability"))
+            saved = self.keep(directory)
+            _work, calls = self.run_review(
+                directory, execute=self.engine(), saved=saved,
+                wrapper=lambda prompt, schema: f"{prompt}\nReturn JSON for {json.dumps(schema)}",
+            )
+            self.assertEqual(
+                calls, ["prompt metadata", "prompt literature_notability", "prompt synthesis"]
+            )
+
+    stopping_rubric = {
+        "stop_after_mandatory_reject": True,
+        "minimum_score": 3,
+        "mandatory_reject_below_minimum": ["notability"],
+        "steps": [
+            {"id": "literature_notability", "score_keys": ["notability"]},
+            {"id": "metadata", "score_keys": ["metadata"]},
+            {"id": "synthesis"},
+        ],
+    }
+
+    def test_a_stopped_review_resumes_into_the_same_stop(self):
+        rejecting = {"literature_notability": {"notability": 1}}
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ReviewerError):
+                self.run_review(
+                    directory, rubric=self.stopping_rubric,
+                    execute=self.engine(fail_on="synthesis", scores=rejecting),
+                )
+            saved = self.keep(directory)
+            self.assertEqual(
+                [item["step"] for item in saved["passes"]], ["literature_notability"]
+            )
+
+            _work, calls = self.run_review(
+                directory, rubric=self.stopping_rubric, saved=saved,
+                execute=self.engine(scores=rejecting),
+            )
+            # The reused notability check stops the review again: the skipped
+            # check stays skipped and synthesis is asked for a rejection.
+            self.assertEqual(calls, ["prompt synthesis"])
+            self.assertEqual(self.schemas, [{"type": "object", "stopped": True}])
+
+    def test_a_retry_never_reuses_a_check_past_a_new_mandatory_reject(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ReviewerError):
+                self.run_review(
+                    directory, rubric=self.stopping_rubric,
+                    execute=self.engine(
+                        fail_on="synthesis", scores={"literature_notability": {"notability": 4}},
+                    ),
+                )
+            saved = self.keep(directory)
+            self.assertEqual(
+                [item["step"] for item in saved["passes"]], ["literature_notability", "metadata"]
+            )
+
+            # The notability check is asked again (its prompt changed) and now
+            # rejects, so the saved metadata check is neither reused nor re-run.
+            work, calls = self.run_review(
+                directory, rubric=self.stopping_rubric, saved=saved,
+                prompts={"literature_notability": "prompt literature_notability\nnew evidence"},
+                execute=self.engine(scores={"literature_notability": {"notability": 1}}),
+            )
+            self.assertEqual(
+                calls, ["prompt literature_notability\nnew evidence", "prompt synthesis"]
+            )
+            self.assertEqual(self.schemas[-1], {"type": "object", "stopped": True})
+            spend = json.loads((work / "spend.json").read_text())
+            self.assertEqual(
+                [item["step"] for item in spend["passes"]], ["literature_notability", "synthesis"]
+            )
 
     def test_an_explicit_review_neither_reads_nor_keeps_a_checkpoint(self):
         # Only the automatic pass sets resume_passes; an operator's

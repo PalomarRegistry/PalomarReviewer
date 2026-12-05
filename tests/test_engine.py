@@ -101,6 +101,8 @@ class EngineConfigurationTests(unittest.TestCase):
                 "-c",
                 'model_verbosity="medium"',
                 "-c",
+                "model_context_window=272000",
+                "-c",
                 "model_reasoning_effort=high",
                 "-",
             ],
