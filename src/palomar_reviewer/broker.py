@@ -42,8 +42,12 @@ The contract, exactly:
   process is made the same for every pass under that key: client-made input
   item ids are derived from their position, the session headers from the key, and
   per-turn analytics (`client_metadata`, `x-codex-turn-metadata`) are not
-  forwarded. This happens after admission and only replaces identifiers or
-  drops metadata, so it cannot make an admitted request do anything new.
+  forwarded. On the API, the pass's prompt is also split at the trusted
+  configuration's cache breakpoints into consecutive text blocks marked as
+  explicit provider cache breakpoints, since the provider saves a prefix only
+  at a breakpoint. This happens after admission and only replaces
+  identifiers, drops metadata or marks where the provider may cache, so it
+  cannot make an admitted request do anything new.
 * Request headers are forwarded from a fixed allowlist of what pinned Codex
   sends, and response headers from what it reads. Anything else a process in
   the namespace invents is dropped rather than handed to the provider, and
@@ -264,6 +268,64 @@ def derived_uuid(*parts: str) -> str:
     return f"{text[:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:]}"
 
 
+def text_prefix_digest(text: str) -> str:
+    """How a configured cache breakpoint names the text that must precede it."""
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def with_cache_breakpoints(
+    items: list[Any], breakpoints: tuple[tuple[int, str], ...]
+) -> list[Any]:
+    """`items` with explicit cache breakpoints inside the message that carries the prompt.
+
+    A breakpoint is a character offset into the pass's prompt and the digest of
+    the prompt up to it. A user message whose only content is one text block
+    beginning with that exact text is split there into consecutive text
+    blocks, each but the last marked as a breakpoint. The text the model reads
+    is unchanged; only where the provider may save and look up a prefix is.
+    Any other item, or a text the digests do not match, is left as it is, so
+    nothing else a request carries can be split.
+    """
+    if not breakpoints:
+        return items
+    marked = []
+    for item in items:
+        content = item.get("content") if isinstance(item, dict) else None
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "message"
+            and item.get("role") == "user"
+            and isinstance(content, list)
+            and len(content) == 1
+            and isinstance(content[0], dict)
+            and content[0].get("type") == "input_text"
+            and set(content[0]) == {"type", "text"}
+            and isinstance(content[0]["text"], str)
+        ):
+            text = content[0]["text"]
+            offsets = [
+                offset
+                for offset, digest in breakpoints
+                if 0 < offset < len(text) and text_prefix_digest(text[:offset]) == digest
+            ]
+            if offsets:
+                blocks = []
+                start = 0
+                for offset in offsets:
+                    blocks.append(
+                        {
+                            "type": "input_text",
+                            "text": text[start:offset],
+                            "prompt_cache_breakpoint": dict(CACHE_BREAKPOINT),
+                        }
+                    )
+                    start = offset
+                blocks.append({"type": "input_text", "text": text[start:]})
+                item = {**item, "content": blocks}
+        marked.append(item)
+    return marked
+
+
 def stable_input_ids(items: list[Any], *, key: str) -> list[Any]:
     """`items` with each client-made id replaced by one its position fixes.
 
@@ -289,6 +351,16 @@ REFUSED_SERVICE_TIERS = frozenset({"priority", "scale"})
 # What a configured prompt cache key may look like: short, printable, and with
 # nothing in it that needs escaping.
 PROMPT_CACHE_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+# The provider saves a prompt prefix to its cache only at a breakpoint: by
+# default the end of a request's latest message, and anywhere else only where
+# the request marks one explicitly. A pass sends its whole prompt as one user
+# message, so the part every pass of a review shares ends inside that message,
+# where nothing is saved, and the next pass's first request finds only what
+# precedes the message (the Codex preamble). Each request can write at most
+# four breakpoints, one of which the implicit breakpoint takes.
+MAX_CACHE_BREAKPOINTS = 3
+CACHE_BREAKPOINT = {"mode": "explicit"}
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # Returned to the client: what it needs to read the stream, to keep the timing
 # of a refusal, and to route the rest of its turn. The provider's account-level
 # rate-limit and credit-balance headers are deliberately not among them: they
@@ -410,6 +482,9 @@ class BrokerPolicy:
     connect_seconds: float = UPSTREAM_CONNECT_SECONDS
     read_seconds: float = UPSTREAM_READ_SECONDS
     prompt_cache_key: str | None = None
+    # `(offset, sha256 of the prompt up to it)`, increasing: see
+    # `with_cache_breakpoints`. Only with a cache key, and only on the API.
+    cache_breakpoints: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.model.strip():
@@ -422,6 +497,26 @@ class BrokerPolicy:
             and PROMPT_CACHE_KEY_PATTERN.fullmatch(self.prompt_cache_key)
         ):
             raise BrokerError("the prompt cache key is not a short printable token")
+        breakpoints = tuple(
+            tuple(pair) if isinstance(pair, list | tuple) else pair
+            for pair in (self.cache_breakpoints or ())
+        )
+        object.__setattr__(self, "cache_breakpoints", breakpoints)
+        if breakpoints and self.prompt_cache_key is None:
+            raise BrokerError("cache breakpoints need a prompt cache key")
+        if len(breakpoints) > MAX_CACHE_BREAKPOINTS or not all(
+            isinstance(pair, tuple)
+            and len(pair) == 2
+            and type(pair[0]) is int
+            and pair[0] > 0
+            and isinstance(pair[1], str)
+            and SHA256_HEX.fullmatch(pair[1])
+            for pair in breakpoints
+        ) or [pair[0] for pair in breakpoints] != sorted({pair[0] for pair in breakpoints}):
+            raise BrokerError(
+                f"cache breakpoints are at most {MAX_CACHE_BREAKPOINTS} increasing "
+                "offsets, each with a SHA-256 digest"
+            )
 
     @property
     def responses_path(self) -> str:
@@ -442,6 +537,7 @@ class BrokerPolicy:
             "connect_seconds": self.connect_seconds,
             "read_seconds": self.read_seconds,
             "prompt_cache_key": self.prompt_cache_key,
+            "cache_breakpoints": [list(pair) for pair in self.cache_breakpoints],
         }
 
     @classmethod
@@ -881,6 +977,12 @@ class _Handler(BaseHTTPRequestHandler):
             request.pop(name, None)
         if isinstance(request.get("input"), list):
             request["input"] = stable_input_ids(request["input"], key=key)
+            # The ChatGPT backend's request schema is not the API's, and
+            # nothing has shown it accepts a breakpoint.
+            if self.policy.upstream == "api":
+                request["input"] = with_cache_breakpoints(
+                    request["input"], self.policy.cache_breakpoints
+                )
         try:
             forwarded = json.dumps(request, separators=(",", ":"), allow_nan=False).encode("ascii")
         except ValueError:

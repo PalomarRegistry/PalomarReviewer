@@ -57,6 +57,38 @@ the estimate is about $0.53 saved per review (44%).
 Cross-pass caching work is parked here. Replaying `x-codex-turn-state` across
 passes was considered and rejected.
 
+## Cause on the API: no breakpoint inside the prompt message
+
+The first canary on the API (State `reviewer-canary.yml` runs 47454395062 and
+47454640054, on #193 and #194) still read exactly 9,721 tokens on the first
+request of every pass. Running pinned Codex through the real broker against a
+recording fake upstream, with two real pass prompts of one review, shows the
+two forwarded bodies are byte-identical up to byte 222,275 of 228,864: the
+tools item, the Codex instructions, the skills message, the environment
+context and the first ~160k characters of the prompt. So nothing the client
+or broker sends differs where it matters.
+
+The provider's prompt caching guide gives the reason. On GPT-5.6 and later a
+prefix is saved only at a cache breakpoint, and in implicit mode the only one
+placed is at the end of the request's latest message. A lookup walks the
+request's own boundaries: its explicit breakpoints, the implicit one, up to 20
+earlier message endings, and the end of the initial block of developer
+messages. Codex sends a pass's whole prompt as one user message, so the part
+the passes share ends inside that message, where there is neither a saved
+prefix nor a lookup boundary. The only boundary two passes have in common is
+the end of the initial developer messages, which is the 9,721 tokens. Within
+a pass, each request's prefix is the previous request's last message ending,
+which is why those hit.
+
+The fix is to mark explicit breakpoints (`prompt_cache_breakpoint`) on text
+blocks inside that message: `cli.prompt_cache_breakpoints` chooses up to three
+offsets (end of the shared binding policy, end of the leading evidence
+envelope, end of the evidence group most passes share) and the broker splits
+the prompt there (`broker.with_cache_breakpoints`). Replayed over the canary's
+prompts, a pass's first request then shares about 80% of its prompt
+characters with an earlier pass's saved prefix, against about 0% beyond the
+preamble now.
+
 ## What to measure first when API credits return
 
 1. Run a review on the promoted Reviewer and read the first request of each

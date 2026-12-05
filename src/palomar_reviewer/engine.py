@@ -916,6 +916,7 @@ def _run_brokered_codex(
     output_name: str,
     libraries: Path | None = None,
     prompt_cache_key: str | None = None,
+    cache_breakpoints: Sequence[int] = (),
 ) -> tuple[str, dict[str, Any]]:
     """One Codex pass, authenticated only by a broker that outlives nothing.
 
@@ -956,6 +957,11 @@ def _run_brokered_codex(
             upstream=upstream,
             upstream_origin=model_broker.configured_upstream_origin(upstream=upstream),
             prompt_cache_key=prompt_cache_key,
+            cache_breakpoints=tuple(
+                (offset, model_broker.text_prefix_digest(prompt[:offset]))
+                for offset in cache_breakpoints
+                if 0 < offset < len(prompt)
+            ) if prompt_cache_key is not None else (),
         )
     except model_broker.BrokerError as error:
         raise EngineError(f"the loopback model broker failed: {error}") from error
@@ -1047,6 +1053,7 @@ def _execute(
     libraries: Path | None = None,
     prompt_cache_key: str | None = None,
     schema_in_prompt: bool = False,
+    cache_breakpoints: Sequence[int] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Implement one engine pass behind the public operational-error boundary.
 
@@ -1055,6 +1062,11 @@ def _execute(
     schema, so that passes with different schemas send one request prefix.
     The result is validated against `schema` either way. Other engines are
     given `schema` as before.
+
+    `cache_breakpoints` are character offsets into `prompt` where the part it
+    shares with other passes ends. With a cache key, the broker marks each as
+    an explicit provider cache breakpoint (`broker.with_cache_breakpoints`);
+    other engines ignore them.
     """
     validate_config(engine, command)
     in_prompt = engine == "codex" and schema_in_prompt
@@ -1082,6 +1094,7 @@ def _execute(
             output_name=output_path.name,
             libraries=libraries,
             prompt_cache_key=prompt_cache_key,
+            cache_breakpoints=cache_breakpoints,
         )
         (raw_path.parent / f"{raw_path.stem}.events.jsonl").write_text(
             events, encoding="utf-8"
@@ -1149,6 +1162,7 @@ def execute(
     libraries: Path | None = None,
     prompt_cache_key: str | None = None,
     schema_in_prompt: bool = False,
+    cache_breakpoints: Sequence[int] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one engine pass, exposing expected operational failures as EngineError."""
     try:
@@ -1165,6 +1179,7 @@ def execute(
             libraries=libraries,
             prompt_cache_key=prompt_cache_key,
             schema_in_prompt=schema_in_prompt,
+            cache_breakpoints=cache_breakpoints,
         )
     except (OSError, UnicodeError) as error:
         raise EngineError(f"review engine I/O failed: {error}") from error
