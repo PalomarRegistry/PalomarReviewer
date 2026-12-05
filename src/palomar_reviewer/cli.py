@@ -336,6 +336,12 @@ class UniqueKeySafeLoader(yaml.SafeLoader):
     """Safe YAML loader that rejects ambiguous mappings before registration."""
 
 
+PALOMAR_ZULIP_CHANNEL = (
+    "the #Palomar channel on the Lean Zulip "
+    "(https://leanprover.zulipchat.com/#narrow/channel/621638-Palomar)"
+)
+
+
 def _construct_unique_mapping(
     loader: UniqueKeySafeLoader,
     node: yaml.nodes.MappingNode,
@@ -3476,7 +3482,7 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
                     pass  # Keep the authenticated synthetic report if metadata is unavailable.
                 if resource_failure is None:
                     diagnostics[0]["next_action"] = (
-                        "Contact Kim Morrison (@kim-em on GitHub) with the workflow URL "
+                        f"Ask in {PALOMAR_ZULIP_CHANNEL}, with the workflow URL, "
                         "to investigate the interruption and request larger-runner access if needed. "
                         "Cancellation alone cannot authorize an automatic resource retry."
                     )
@@ -3536,14 +3542,14 @@ def ingest_failure_diagnostics(state: dict[str, Any], root: Path) -> dict[str, A
         for diagnostic in diagnostics:
             diagnostic["retryable"] = False
             diagnostic["next_action"] = (
-                "The operator-launched AWS attempt also reached a resource limit. Contact Kim "
-                "Morrison (@kim-em on GitHub) with the workflow URL for help."
+                "The operator-launched AWS attempt also reached a resource limit. Ask in "
+                f"{PALOMAR_ZULIP_CHANNEL}, with the workflow URL, for help."
                 if resource_failure["profile"] in resource_failover.OPERATOR_PROFILES else
-                "The larger-runner attempt also reached a resource limit. Contact Kim Morrison "
-                "(@kim-em on GitHub) with the workflow URL for help. "
+                "The larger-runner attempt also reached a resource limit. Ask in "
+                f"{PALOMAR_ZULIP_CHANNEL}, with the workflow URL, for help. "
                 "Automatic escalation stops after one retry."
                 if resource_failure["profile"] == "palomar-namespace-32x64-v1" else
-                "Contact Kim Morrison (@kim-em on GitHub) with the workflow URL "
+                f"Ask in {PALOMAR_ZULIP_CHANNEL}, with the workflow URL, "
                 "to request access to larger runners. Automatic resource retries require an "
                 "allowlisted GitHub account; repeatedly submitting the same commit will not grant access."
             )

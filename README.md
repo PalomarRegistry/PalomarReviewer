@@ -72,8 +72,8 @@ ineligible: it cannot be distinguished from a manual cancellation. The verifier'
 supervised deadline normally supplies eligible timeout evidence before that job
 limit. Unsupervised network/operation timeouts also remain ineligible. Missing
 artifacts, arbitrary exit statuses and log text cannot establish an OOM. The
-public advice directs the submitter to Kim Morrison (@kim-em on GitHub) to
-request larger-runner access. PalomarServer owns the GitHub-user allowlist and
+public advice directs the submitter to the #Palomar channel on the Lean Zulip
+to request larger-runner access. PalomarServer owns the GitHub-user allowlist and
 may queue one 16×32 → 32×64 attempt; Reviewer only authenticates the evidence and
 the admitted attempt/profile, and does not dispatch retries.
 
