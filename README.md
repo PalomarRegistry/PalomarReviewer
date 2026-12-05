@@ -336,6 +336,19 @@ on the status page. Every write is conditional on the blob it read, and anything
 not `review-failed`, including a withdrawn submission, is refused. The State
 workflow's `requeue_review` input runs the single-submission form.
 
+A failed attempt does not pay again for the passes it completed. When the
+automatic pass's review or delivery fails, it keeps those pass results in
+`submissions/<id>/review-checkpoint.json` in State (never for a confidential
+submission), and the next attempt reuses a pass only if its exact rendered
+prompt and result schema are unchanged under the same policy commit, engine
+identity, reasoning effort, source and mechanical report. Earlier results are
+part of later prompts, so a re-run pass that answers differently invalidates
+every later pass that reads it. Every reused result goes through the same
+credential and coverage checks as a fresh one, its original usage is counted in
+the delivered review's spend, and synthesis always runs again. A delivered
+review removes the checkpoint. An operator's explicit `palomar-review run`
+neither reads nor writes one.
+
 The current rubric contract is schema version 10. The reviewer temporarily also
 accepts versions 7, 8, and 9 so existing reviews and the separately deployed
 policy can roll forward safely; new policy work targets version 10. It rejects

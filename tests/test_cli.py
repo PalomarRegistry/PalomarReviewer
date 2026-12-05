@@ -7360,6 +7360,41 @@ class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
             self.assertEqual(cli.auto(self.opts()), 1)
         self.assertEqual(advanced.call_args.args[1], "awaiting-review")
 
+    def test_a_failed_review_keeps_its_passes_and_a_delivered_one_discards_them(self):
+        live = self.row("aaaaaaaaaaaa", status="awaiting-review")
+        read, explode = self.moving(live, live)
+        with (
+            mock.patch.object(cli, "open_index", return_value={"open": [live["id"]]}),
+            mock.patch.object(cli, "submission_state", side_effect=read),
+            mock.patch.object(cli, "begin_renderability_check", side_effect=lambda r: r),
+            mock.patch.object(cli, "ensure_review_renderable"),
+            mock.patch.object(cli, "begin_review", side_effect=lambda r: r),
+            mock.patch.object(cli, "record_review_duration"),
+            mock.patch.object(cli, "advance_state"),
+            mock.patch.object(cli, "run_review", side_effect=explode) as review,
+            mock.patch.object(cli, "save_review_checkpoint") as keep,
+            mock.patch.object(cli, "discard_review_checkpoint") as discard,
+        ):
+            self.assertEqual(cli.auto(self.opts()), 1)
+        self.assertTrue(review.call_args.args[0].resume_passes)
+        self.assertEqual(keep.call_args.args[0]["id"], live["id"])
+        discard.assert_not_called()
+
+        with (
+            mock.patch.object(cli, "open_index", return_value={"open": [live["id"]]}),
+            mock.patch.object(cli, "submission_state", return_value=live),
+            mock.patch.object(cli, "begin_renderability_check", side_effect=lambda r: r),
+            mock.patch.object(cli, "ensure_review_renderable"),
+            mock.patch.object(cli, "begin_review", side_effect=lambda r: r),
+            mock.patch.object(cli, "record_review_duration"),
+            mock.patch.object(cli, "run_review", return_value=0),
+            mock.patch.object(cli, "save_review_checkpoint") as keep,
+            mock.patch.object(cli, "discard_review_checkpoint") as discard,
+        ):
+            self.assertEqual(cli.auto(self.opts()), 0)
+        keep.assert_not_called()
+        self.assertEqual(discard.call_args.args[0]["id"], live["id"])
+
     def test_a_failed_review_recovers_with_the_written_sha_when_reread_fails(self):
         live = self.row(
             "aaaaaaaaaaaa",

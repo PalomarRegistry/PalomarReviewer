@@ -38,6 +38,7 @@ from . import engine as engine_execution
 from . import mechanical as mechanical_evidence
 from . import operator_alerts as operator_notifications
 from . import registration as registration_authority
+from . import resume as review_resume
 from . import usage as usage_accounting
 from .errors import (
     AlreadyRegisteredError,
@@ -6485,6 +6486,89 @@ def validate_synthesis_policy(
         )
 
 
+def _review_checkpoint_path(submission_id: str) -> str:
+    return f"submissions/{submission_id}/{review_resume.FILENAME}"
+
+
+def load_review_checkpoint(
+    work: Path, submission_id: str, bound: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Passes a failed attempt completed under exactly this binding, by step.
+
+    A checkpoint that exists is noted in the workspace whether or not it is
+    usable, so that a delivered review removes it.
+    """
+    saved = state_json(_review_checkpoint_path(submission_id))
+    if saved is None:
+        return {}
+    (work / "review-checkpoint-blob").write_text(f"{saved.get('_blob_sha') or ''}\n")
+    usable = review_resume.usable_passes(saved, submission_id=submission_id, bound=bound)
+    if usable:
+        print(
+            f"An earlier attempt completed {len(usable)} pass(es) under the same policy, "
+            "engine and evidence; each is reused only if its prompt is unchanged.",
+            file=sys.stderr,
+        )
+    else:
+        print("The saved review checkpoint does not bind this attempt; ignoring it.",
+              file=sys.stderr)
+    return usable
+
+
+def save_review_checkpoint(record: dict[str, Any], root: Path) -> None:
+    """Keep in State the passes a failed attempt completed. Never raises.
+
+    Called while a review failure is propagating, so a problem here is reported
+    and swallowed: it must not replace the failure it is recording.
+    """
+    try:
+        if confidential_mode.is_confidential(record):
+            return
+        local = root / record["id"] / review_resume.FILENAME
+        if not local.is_file():
+            return
+        checkpoint = load_json(local)
+        if not isinstance(checkpoint, dict) or not checkpoint.get("passes"):
+            return
+        checkpoint["saved_at"] = utc_now()
+        if review_resume.encoded_size(checkpoint) > review_resume.MAX_BYTES:
+            print(f"::warning::the review checkpoint for {record['id']} is too large to keep",
+                  file=sys.stderr)
+            return
+        path = _review_checkpoint_path(record["id"])
+        existing = state_json(path)
+        put_state(
+            path,
+            checkpoint,
+            f"Keep {len(checkpoint['passes'])} completed review pass(es) ({record['id']})",
+            blob_sha=(existing or {}).get("_blob_sha"),
+        )
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        print(f"::warning::could not keep the review checkpoint for {record.get('id')}: {error}",
+              file=sys.stderr)
+
+
+def discard_review_checkpoint(record: dict[str, Any], root: Path) -> None:
+    """Remove the checkpoint of a delivered review. Never raises: it is inert."""
+    try:
+        if not (root / record["id"] / "review-checkpoint-blob").is_file():
+            return
+        if os.environ.get("PALOMAR_ALLOW_STATE_WRITES") != "1":
+            raise ReviewerError("State writes are not enabled")
+        path = _review_checkpoint_path(record["id"])
+        existing = state_json(path)
+        if existing is None:
+            return
+        gh([
+            "api", "--method", "DELETE", f"repos/{STATE_REPO}/contents/{path}",
+            "-f", f"message=Discard the review checkpoint of a delivered review ({record['id']})",
+            "-f", f"sha={existing['_blob_sha']}",
+        ])
+    except Exception as error:  # noqa: BLE001 - a leftover checkpoint is never reused stale
+        print(f"::warning::could not discard the review checkpoint for {record.get('id')}: {error}",
+              file=sys.stderr)
+
+
 def run_review(args: argparse.Namespace) -> int:
     if args.submission is None:
         candidates = queue()
@@ -6619,6 +6703,24 @@ def run_review(args: argparse.Namespace) -> int:
         raise ReviewerError(str(error)) from error
     layout = prompt_layout(rubric)
     cache_key = engine_execution.prompt_cache_key(policy_commit=policy_commit, model=args.model)
+    # Only the automatic pass resumes: an operator's explicit re-review pays for
+    # a fresh one. A confidential review keeps nothing in State.
+    resuming = bool(getattr(args, "resume_passes", False)) and not (
+        confidential_mode.is_confidential(state)
+    )
+    local_checkpoint = work / review_resume.FILENAME
+    local_checkpoint.unlink(missing_ok=True)
+    (work / "review-checkpoint-blob").unlink(missing_ok=True)
+    resume_binding = review_resume.binding(
+        policy_commit=policy_commit,
+        engine_identity=model_id,
+        reasoning_effort=args.reasoning_effort,
+        mechanical=mechanical,
+    ) if resuming else None
+    saved_passes = (
+        load_review_checkpoint(work, args.submission, resume_binding) if resuming else {}
+    )
+    completed: list[dict[str, Any]] = []
     # Set once a check makes the rejection certain; see `mandatory_reject_stop`.
     skipped: list[str] | None = None
     for step in rubric["steps"]:
@@ -6644,25 +6746,37 @@ def run_review(args: argparse.Namespace) -> int:
             if skipped is not None and step["id"] == "synthesis"
             else pass_schema(step, rubric)
         )
-        try:
-            result, usage = engine_execution.execute(
-                prompt,
-                engine=args.engine,
-                command=args.command,
-                model=args.model,
-                cwd=work / "source",
-                schema=result_schema,
-                raw_path=work / "raw" / f"{step['id']}.txt",
-                allow_network=step["id"] == "literature_notability",
-                reasoning_effort=args.reasoning_effort,
-                libraries=(work / "libraries") if libraries else None,
-                prompt_cache_key=cache_key,
-                schema_in_prompt=True,
-            )
-        except engine_execution.EngineError as error:
-            # ReviewerError is the CLI's single operational failure contract;
-            # the engine module has no dependency back into this monolith.
-            raise ReviewerError(str(error)) from error
+        # What the engine is sent, wrapper text included, so that a reviewer
+        # release that changes how a pass is asked never reuses an old answer.
+        request = engine_execution.prompt_with_schema(prompt, result_schema)
+        reused = (
+            review_resume.reusable(saved_passes, step["id"], prompt=request, schema=result_schema)
+            if step["id"] != "synthesis"
+            else None
+        )
+        if reused is not None:
+            result, usage = reused
+            print(f"Reusing the {step['id']} pass an earlier attempt completed.", file=sys.stderr)
+        else:
+            try:
+                result, usage = engine_execution.execute(
+                    prompt,
+                    engine=args.engine,
+                    command=args.command,
+                    model=args.model,
+                    cwd=work / "source",
+                    schema=result_schema,
+                    raw_path=work / "raw" / f"{step['id']}.txt",
+                    allow_network=step["id"] == "literature_notability",
+                    reasoning_effort=args.reasoning_effort,
+                    libraries=(work / "libraries") if libraries else None,
+                    prompt_cache_key=cache_key,
+                    schema_in_prompt=True,
+                )
+            except engine_execution.EngineError as error:
+                # ReviewerError is the CLI's single operational failure contract;
+                # the engine module has no dependency back into this monolith.
+                raise ReviewerError(str(error)) from error
         # Here rather than only at the end, so a pass that came back holding a
         # credential fails as that pass, before its findings are quoted into
         # the prompt for the next one and before a dry run prints the assembled
@@ -6679,6 +6793,14 @@ def run_review(args: argparse.Namespace) -> int:
             validate_classification_coverage(result, step, mechanical)
             passes.append(result)
             write_json(work / "passes" / f"{step['id']}.json", result)
+            if resuming:
+                # Local until a failure asks `save_review_checkpoint` to keep it.
+                completed.append(review_resume.entry(
+                    step["id"], prompt=request, schema=result_schema, result=result, usage=usage,
+                ))
+                write_json(local_checkpoint, review_resume.document(
+                    args.submission, bound=resume_binding, passes=completed, saved_at="",
+                ))
             if mandatory_reject_stop(result, step, rubric):
                 skipped = stopped_review_skips(passes, rubric) or []
                 print(
@@ -10777,12 +10899,21 @@ def auto(args: argparse.Namespace) -> int:
             record = begin_review(record)
             review_begun = True
             reviews_started += 1
+            work_root = Path(args.work_dir).expanduser().resolve()
             for apply_step in (False, True):
                 step = argparse.Namespace(**vars(args))
                 step.submission = record["id"]
                 step.apply = apply_step
                 step.policy_ref = args.policy_ref
-                run_review(step)
+                step.resume_passes = True
+                try:
+                    run_review(step)
+                except Exception:
+                    # The next attempt runs on another runner; keep what this
+                    # one already paid for, then let the failure settle below.
+                    save_review_checkpoint(record, work_root)
+                    raise
+            discard_review_checkpoint(record, work_root)
             if not record.get("registry_correction"):
                 record_review_duration(time.monotonic() - started)
             advanced += 1
