@@ -24,6 +24,22 @@ class AlreadyRegisteredError(DeterministicRegistrationError):
         self.registration_id = registration_id
 
 
+class SourceUnavailableError(DeterministicRegistrationError):
+    """GitHub confirms the submitted source repository can no longer be read.
+
+    Raised only after an authenticated API read answers 404, so a network or
+    credential failure never reaches it. Retrying cannot help and no operator
+    can fix it: only the submitter can restore the repository or submit again.
+    Any saved render request is finished too, because it renders that source.
+    """
+
+    render_request_finished = True
+
+    def __init__(self, message: str, *, repository: str) -> None:
+        super().__init__(message)
+        self.repository = repository
+
+
 class RegistrationDeferred(ReviewerError):
     """A registration is safe but another durable allocation must finish first."""
 

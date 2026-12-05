@@ -7084,6 +7084,87 @@ class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
                 self.assertEqual(settled["renderability_request"], None if terminal else request)
                 self.assertEqual(settled["renderability_attempts"], 1)
 
+    def test_a_deleted_source_repository_settles_instead_of_resuming_its_render(self):
+        """The repository was deleted, so each pass failed to clone it, kept
+        the saved render request and tried again, for ever."""
+        request = {"request_id": "a" * 32}
+        row = self.row("aaaaaaaaaaaa", status="awaiting-review", renderability_attempts=1,
+                       renderability_request=request, renderability_resume_failures=2,
+                       review_retry_after="2026-12-01T00:00:00Z")
+        listing, state = self.records(row)
+        gone = cli.SourceUnavailableError("gone", repository="example/project")
+        with (listing, state, mock.patch.object(cli, "put_state") as put,
+              mock.patch.object(cli, "ensure_review_renderable", side_effect=gone),
+              mock.patch.object(cli, "run_review") as review):
+            self.assertEqual(cli.auto(self.opts()), 0)
+        review.assert_not_called()
+        settled = put.call_args.args[1]
+        self.assertEqual(settled["status"], "verification-failed")
+        self.assertIsNone(settled["renderability_request"])
+        self.assertIsNone(settled["review_retry_after"])
+        self.assertIsNone(settled["renderability_resume_failures"])
+        [diagnostic] = settled["failure"]["diagnostics"]
+        self.assertEqual(diagnostic["code"], "submitter.repository_unavailable")
+        self.assertEqual(diagnostic["owner"], "submitter")
+        self.assertFalse(diagnostic["retryable"])
+        self.assertEqual(
+            settled["events"][-1]["note"],
+            "The submitted repository can no longer be read. Restore it or make a new submission.",
+        )
+
+    def test_a_deleted_source_leaves_a_record_that_moved_alone(self):
+        row = self.row("aaaaaaaaaaaa", status="awaiting-review",
+                       renderability_request={"request_id": "a" * 32})
+        withdrawn = {**row, "status": "withdrawn"}
+        gone = cli.SourceUnavailableError("gone", repository="example/project")
+        with (mock.patch.object(cli, "open_index", return_value={"open": [row["id"]]}),
+              mock.patch.object(cli, "submission_state", side_effect=[row, withdrawn]),
+              mock.patch.object(cli, "begin_renderability_check", side_effect=lambda r: r),
+              mock.patch.object(cli, "ensure_review_renderable", side_effect=gone),
+              mock.patch.object(cli, "put_state") as put):
+            self.assertEqual(cli.auto(self.opts()), 0)
+        put.assert_not_called()
+
+    def test_resuming_a_saved_render_after_the_same_failure_is_bounded(self):
+        request = {"request_id": "a" * 32}
+        for previous in range(cli.RENDER_RESUME_FAILURE_LIMIT):
+            with self.subTest(previous=previous):
+                row = self.row("aaaaaaaaaaaa", status="awaiting-review", renderability_attempts=1,
+                               renderability_request=request,
+                               renderability_resume_failures=previous or None)
+                listing, state = self.records(row)
+                with (listing, state, mock.patch.object(cli, "put_state") as put,
+                      mock.patch.object(cli, "ensure_review_renderable",
+                                        side_effect=ReviewerError("clone interrupted"))):
+                    self.assertEqual(cli.auto(self.opts()), 1)
+                settled = put.call_args.args[1]
+                self.assertEqual(settled["renderability_resume_failures"], previous + 1)
+                if previous + 1 < cli.RENDER_RESUME_FAILURE_LIMIT:
+                    self.assertEqual(settled["status"], "awaiting-review")
+                    self.assertEqual(settled["renderability_request"], request)
+                    self.assertIsNotNone(settled["review_retry_after"])
+                else:
+                    self.assertEqual(settled["status"], "verification-error")
+                    self.assertIsNone(settled["renderability_request"])
+                    self.assertIsNone(settled["review_retry_after"])
+                    self.assertEqual(settled["renderability_error"], "clone interrupted")
+
+    def test_reaching_the_render_workflow_restarts_the_resume_count(self):
+        row = self.row("aaaaaaaaaaaa", status="awaiting-review", renderability_attempts=1,
+                       renderability_request={"request_id": "a" * 32},
+                       renderability_resume_failures=cli.RENDER_RESUME_FAILURE_LIMIT - 1)
+        listing, state = self.records(row)
+        with (listing, state, mock.patch.object(cli, "put_state") as put,
+              mock.patch.object(cli, "ensure_review_renderable",
+                                side_effect=cli.RenderPending("queued"))):
+            self.assertEqual(cli.auto(self.opts()), 0)
+        settled = put.call_args.args[1]
+        self.assertEqual(settled["status"], "awaiting-review")
+        self.assertIsNone(settled["renderability_resume_failures"])
+        with mock.patch.object(cli, "put_state"):
+            reviewing = cli.begin_review({**row, "events": []})
+        self.assertIsNone(reviewing["renderability_resume_failures"])
+
     def test_registry_correction_skips_the_pre_review_renderability_gate(self):
         args = self.opts()
         state = {"registry_correction": {"schema_version": 1}}
@@ -9033,6 +9114,110 @@ class TrustedRunConsumptionTests(unittest.TestCase):
                     download.assert_not_called()
                     clone.assert_not_called()
                     written.assert_not_called()
+
+
+class SourceUnavailableTests(unittest.TestCase):
+    """Only GitHub saying the repository is gone settles a failed clone."""
+
+    SUBMISSION = "a1b2c3d4e5f6"
+
+    def state(self, **fields):
+        return {
+            "id": self.SUBMISSION, "status": "awaiting-review", "events": [],
+            "visibility": "public",
+            "push_proof": {"repository_id": 4242},
+            **fields,
+        }
+
+    def mechanical(self):
+        return {
+            "submission": {"submission_id": self.SUBMISSION},
+            "source": {
+                "repository": "example/project",
+                "repository_url": "https://github.com/example/project",
+                "commit": "1" * 40,
+            },
+        }
+
+    def prepare(self, state, responses):
+        """Run `prepare_workspace` with a clone that fails and the given
+        answers to GitHub's API, recording which endpoints were asked."""
+        asked = []
+
+        def gh_api(command, **kwargs):
+            self.assertEqual(command[:2], ["gh", "api"])
+            asked.append(command[2])
+            answer = responses[command[2]]
+            if isinstance(answer, BaseException):
+                raise answer
+            return subprocess.CompletedProcess(command, 0 if answer == 200 else 1, "",
+                                               "" if answer == 200 else answer)
+
+        with tempfile.TemporaryDirectory() as directory, (
+            mock.patch.object(cli, "submission_state", return_value=state)
+        ), mock.patch.object(
+            cli, "mechanical_report", return_value=(self.mechanical(), "url", {})
+        ), mock.patch.object(
+            cli, "apply_registry_correction_metadata", return_value=False
+        ), mock.patch.object(
+            cli, "clone_at",
+            side_effect=ReviewerError("git fetch failed (128): could not read Username"),
+        ), mock.patch.object(cli, "run", side_effect=gh_api):
+            try:
+                cli.prepare_workspace(self.SUBMISSION, root=Path(directory), policy_ref="main")
+            finally:
+                self.asked = asked
+
+    def test_a_repository_github_reports_missing_by_name_and_id_is_unavailable(self):
+        missing = "gh: Not Found (HTTP 404)"
+        with self.assertRaises(cli.SourceUnavailableError) as raised:
+            self.prepare(self.state(), {
+                "repos/example/project": missing, "repositories/4242": missing,
+            })
+        self.assertEqual(raised.exception.repository, "example/project")
+        self.assertIsInstance(raised.exception, cli.DeterministicRegistrationError)
+        self.assertTrue(raised.exception.render_request_finished)
+        self.assertEqual(self.asked, ["repos/example/project", "repositories/4242"])
+
+    def test_without_a_recorded_repository_id_the_name_read_decides(self):
+        with self.assertRaises(cli.SourceUnavailableError):
+            self.prepare(self.state(push_proof=None),
+                         {"repos/example/project": "gh: Not Found (HTTP 404)"})
+        self.assertEqual(self.asked, ["repos/example/project"])
+
+    def test_a_clone_failure_with_the_repository_present_stays_transient(self):
+        cases = {
+            "present": {"repos/example/project": 200},
+            "renamed": {"repos/example/project": "gh: Not Found (HTTP 404)",
+                        "repositories/4242": 200},
+            "rate limited": {"repos/example/project": "gh: API rate limit exceeded (HTTP 403)"},
+            "server error": {"repos/example/project": "gh: Server Error (HTTP 502)"},
+            "no status": {"repos/example/project": "error connecting to api.github.com"},
+            "timed out": {"repos/example/project":
+                          subprocess.TimeoutExpired(["gh"], 60)},
+        }
+        for name, responses in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ReviewerError) as raised:
+                    self.prepare(self.state(), responses)
+                self.assertNotIsInstance(raised.exception, cli.SourceUnavailableError)
+                self.assertIn("could not read Username", str(raised.exception))
+
+    def test_settling_tells_the_submitter_what_to_do(self):
+        error = cli.SourceUnavailableError("gone", repository="example/project")
+        state = self.state(renderability_request={"request_id": "a" * 32},
+                           review_retry_after="2026-12-01T00:00:00Z",
+                           registration_consent=True)
+        with mock.patch.object(cli, "put_state"):
+            settled = cli.record_source_unavailable(state, error)
+        self.assertEqual(settled["status"], "verification-failed")
+        self.assertIsNone(settled["renderability_request"])
+        self.assertIsNone(settled["review_retry_after"])
+        self.assertFalse(settled["registration_consent"])
+        [diagnostic] = settled["failure"]["diagnostics"]
+        self.assertEqual(diagnostic["code"], "submitter.repository_unavailable")
+        self.assertEqual(diagnostic["summary"], "The submitted repository can no longer be read")
+        self.assertEqual(diagnostic["next_action"], "Restore the repository or make a new submission.")
 
 
 class DeliveredReviewChainTests(unittest.TestCase):

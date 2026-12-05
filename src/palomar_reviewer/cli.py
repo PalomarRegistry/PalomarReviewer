@@ -47,6 +47,7 @@ from .errors import (
     RenderPending,
     RenderRequestError,
     ReviewerError,
+    SourceUnavailableError,
     SubmitterRenderabilityError,
 )
 
@@ -4441,6 +4442,12 @@ def _release_paused_allocation(state: dict[str, Any]) -> dict[str, Any]:
 # anything is counted too.
 REVIEW_ATTEMPT_LIMIT = 3
 RENDERABILITY_ATTEMPT_LIMIT = 3
+# Resuming a saved render request does not count a renderability attempt, so
+# a failure that strikes before the request is reached (a workspace that can
+# no longer be prepared, say) would resume it on every pass for ever. These
+# consecutive failures are counted instead, and any pass that reaches the
+# render workflow starts the count again.
+RENDER_RESUME_FAILURE_LIMIT = 6
 
 # The only two statuses a review pass may settle from. A pass selects its work
 # once and then runs for minutes, so the record can move underneath it: the
@@ -4483,6 +4490,7 @@ def begin_review(state: dict[str, Any]) -> dict[str, Any]:
         renderability_attempts=0,
         renderability_error=None,
         renderability_request=None,
+        renderability_resume_failures=None,
     )
 
 
@@ -4588,6 +4596,56 @@ def record_already_registered(
         registration_consent_review_sha256=None,
     )
     return _release_paused_allocation(settled)
+
+
+def record_source_unavailable(
+    state: dict[str, Any], error: SourceUnavailableError
+) -> dict[str, Any]:
+    """Settle a review whose submitted repository GitHub says is gone.
+
+    Each pass failed to clone it, kept the saved render request for the next
+    pass and tried again, for ever. Nothing Palomar or an operator does can
+    bring the source back, so it settles at once with the submitter's next
+    action, and the saved render request goes with it.
+    """
+    diagnostic = {
+        "code": "submitter.repository_unavailable",
+        "stage": "review",
+        "owner": "submitter",
+        "summary": "The submitted repository can no longer be read",
+        "explanation": (
+            f"GitHub reports that {error.repository} does not exist or is not public, "
+            "so Palomar cannot check out the submitted commit to review it. Nothing was "
+            "published for this submission."
+        ),
+        "next_action": "Restore the repository or make a new submission.",
+        "retryable": False,
+        "repairable": False,
+    }
+    failure = {
+        "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
+        "mode": "full",
+        "phase": "verification",
+        "run": None,
+        "profile_version": None,
+        "diagnostics": [_bounded_diagnostic(diagnostic)],
+    }
+    return advance_state(
+        state,
+        "verification-failed",
+        "The submitted repository can no longer be read. Restore it or make a new submission.",
+        failure=failure,
+        review_error=None,
+        review_retry_after=None,
+        renderability_error=None,
+        renderability_request=None,
+        renderability_resume_failures=None,
+        registration_error=None,
+        registration_failure=None,
+        registration_retry_after=None,
+        registration_consent=False,
+        registration_consent_review_sha256=None,
+    )
 
 
 def begin_registration(state: dict[str, Any]) -> dict[str, Any]:
@@ -5709,6 +5767,39 @@ def submission_workspace(root: Path, submission_id: str, state: dict[str, Any] |
     return private if private.is_dir() else root / submission_id
 
 
+def _github_read_status(endpoint: str) -> int | None:
+    """200 for a successful authenticated read, the HTTP status `gh` reported
+    for a refused one, or None when the failure names no single status."""
+    response = run(["gh", "api", endpoint, "--silent"], check=False, timeout=60)
+    if response.returncode == 0:
+        return 200
+    statuses = _archive_read_statuses(response.stderr or "")
+    return statuses.pop() if len(statuses) == 1 else None
+
+
+def source_repository_gone(repository: str, state: dict[str, Any]) -> bool:
+    """Whether GitHub confirms that the submitted repository no longer exists.
+
+    A failed clone alone proves nothing: the network, GitHub or a credential
+    can fail the same way. Only an authenticated API read answering 404, by
+    name and, when the push proof recorded it, by the repository's immutable
+    ID, settles the submission. Every other outcome, including a failure to
+    ask, leaves the clone failure transient. A renamed or transferred
+    repository still answers by ID, so it is never reported as gone.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        return False
+    endpoints = [f"repos/{repository}"]
+    proof = state.get("push_proof")
+    repository_id = proof.get("repository_id") if isinstance(proof, dict) else None
+    if isinstance(repository_id, int) and not isinstance(repository_id, bool) and repository_id > 0:
+        endpoints.append(f"repositories/{repository_id}")
+    try:
+        return all(_github_read_status(endpoint) == 404 for endpoint in endpoints)
+    except (ReviewerError, OSError, subprocess.SubprocessError):
+        return False
+
+
 def prepare_workspace(
     submission_id: str,
     *,
@@ -5735,7 +5826,17 @@ def prepare_workspace(
     if confidential_mode.is_confidential(state):
         restore_confidential_source(state, mechanical, work / "source")
     else:
-        source_commit = clone_at(source_info["repository_url"], source_info["commit"], work / "source")
+        try:
+            source_commit = clone_at(
+                source_info["repository_url"], source_info["commit"], work / "source"
+            )
+        except ReviewerError as error:
+            if source_repository_gone(source_info["repository"], state):
+                raise SourceUnavailableError(
+                    f"the source repository {source_info['repository']} can no longer be read",
+                    repository=source_info["repository"],
+                ) from error
+            raise
         if source_commit != source_info["commit"]:
             raise ReviewerError("source checkout does not match mechanical report")
     source = work / "source"
@@ -6956,7 +7057,7 @@ def ensure_review_renderable(
         return advance_state(
             fresh, "awaiting-review", "The Challenge renderability check passed",
             renderability=renderability_receipt(report, mechanical), renderability_request=None,
-            renderability_error=None, review_retry_after=None,
+            renderability_error=None, renderability_resume_failures=None, review_retry_after=None,
         )
     return None
 
@@ -10993,6 +11094,28 @@ def auto(args: argparse.Namespace) -> int:
                     fresh, "awaiting-review", "The Challenge rendering workflow is pending",
                     review_retry_after=utc_after(RENDER_RECHECK_SECONDS),
                     renderability_error=None,
+                    renderability_resume_failures=None,
+                )
+        except SourceUnavailableError as error:
+            log_record_failure(
+                record, "review", error,
+                f"source of {record['id']} is gone: {error}", file=sys.stderr,
+            )
+            fresh = recovery_state(record["id"])
+            if fresh is not None and fresh.get("status") in REVIEWABLE_STATUSES:
+                record_source_unavailable(fresh, error)
+                advanced += 1
+            elif fresh is None:
+                failures += 1
+                print(
+                    f"error: submission state disappeared while settling {record['id']}",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"::warning::{record['id']} became {fresh.get('status')}; "
+                    "leaving its newer state unchanged",
+                    file=sys.stderr,
                 )
         except SubmitterRenderabilityError as error:
             log_record_failure(
@@ -11045,16 +11168,31 @@ def auto(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             elif fresh is not None:
-                if (
+                resuming = (
                     not gate_complete and fresh.get("renderability_request")
                     and not getattr(error, "render_request_finished", False)
-                ):
+                )
+                resume_failures = int(fresh.get("renderability_resume_failures") or 0) + 1
+                if resuming and resume_failures < RENDER_RESUME_FAILURE_LIMIT:
                     # Workspace/API failures do not settle the render workflow.
                     # Retain its identity even if this pass never reached it.
                     advance_state(
                         fresh, "awaiting-review", "Palomar will resume the saved Challenge render request",
                         renderability_error=str(error)[:500],
+                        renderability_resume_failures=resume_failures,
                         review_retry_after=utc_after(RENDER_RECHECK_SECONDS),
+                    )
+                elif resuming:
+                    # The same failure pass after pass is not transient. Stop
+                    # where an operator sees it rather than resume for ever.
+                    advance_state(
+                        fresh,
+                        "verification-error",
+                        "Palomar could not complete the Challenge renderability check",
+                        renderability_error=str(error)[:500],
+                        renderability_request=None,
+                        renderability_resume_failures=resume_failures,
+                        review_retry_after=None,
                     )
                 elif review_begun and credit_exhausted_error(str(error)):
                     # Not the submission's failure, and not one more attempt
@@ -11090,6 +11228,7 @@ def auto(args: argparse.Namespace) -> int:
                         ),
                         renderability_error=str(error)[:500],
                         renderability_request=None,
+                        renderability_resume_failures=None,
                         review_retry_after=(
                             None
                             if exhausted_gate
