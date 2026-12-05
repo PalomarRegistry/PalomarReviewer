@@ -112,7 +112,8 @@ class ResourceEvidenceTests(unittest.TestCase):
         failure = self.ingest()
         self.assertEqual(failure["resource_failure"], {"kind": "oom", "profile": PROFILE, "run_id": 42})
         self.assertFalse(failure["diagnostics"][0]["retryable"])
-        self.assertIn("Contact Kim Morrison", failure["diagnostics"][0]["next_action"])
+        self.assertIn("#Palomar channel on the Lean Zulip", failure["diagnostics"][0]["next_action"])
+        self.assertNotIn("Kim", failure["diagnostics"][0]["next_action"])
 
     def test_operator_aws_resource_failure_is_recorded_without_larger_runner_advice(self):
         for kwargs in ({}, {"missing": True, "timed_out": True}):
