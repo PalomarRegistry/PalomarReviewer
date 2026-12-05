@@ -866,8 +866,11 @@ union, so a pass can answer in another pass's shape. Codex review passes
 therefore send no structured-output schema. Each pass's own schema is stated at
 the end of its prompt, which is that pass's own part of the prompt anyway, and
 the answer is validated against it as strictly as before; one code fence around
-the whole answer is tolerated, any other prose is not. The `claude` and custom
-command engines are given their pass's schema as before.
+the whole answer is tolerated, any other prose is not. Without constrained
+decoding the model can leave out a score key the pass does not own, which the
+schema allows only as null; such a key is filled in as null before validation.
+A missing score the pass owns, or any other missing property, still fails. The
+`claude` and custom command engines are given their pass's schema as before.
 
 Two details are the difference between a boundary and the appearance of one.
 The trusted reviewer, not the broker child, binds the loopback port and holds
