@@ -102,6 +102,8 @@ class ResumeRunReviewTests(unittest.TestCase):
             engine_execution, "prompt_with_schema",
             side_effect=wrapper or (lambda prompt, schema: f"{prompt}\n{json.dumps(schema)}"),
         ))
+        requests.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        requests.enter_context(contextlib.redirect_stdout(io.StringIO()))
         with (
             requests,
             mock.patch.object(
@@ -127,8 +129,6 @@ class ResumeRunReviewTests(unittest.TestCase):
             mock.patch.object(cli, "validate_synthesis_policy"),
             mock.patch.object(cli, "normalize_final", return_value={"schema_version": 3}),
             mock.patch.object(cli.jsonschema, "validate"),
-            contextlib.redirect_stderr(io.StringIO()),
-            contextlib.redirect_stdout(io.StringIO()),
         ):
             try:
                 cli.run_review(args)
