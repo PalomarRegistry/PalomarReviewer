@@ -842,6 +842,17 @@ broker forwards its own compact ASCII serialization of the request it admitted,
 so what the provider reads is exactly what the broker decided on; a body JSON
 cannot carry, such as one with a non-finite number, is refused.
 
+The provider caches the request's structured-output schema with that prefix,
+and reads it ahead of the prompt: two requests that differ only in their schema
+share almost nothing. A single schema for all passes would have to be a union
+the model picks a member of, and constrained decoding guarantees only the
+union, so a pass can answer in another pass's shape. Codex review passes
+therefore send no structured-output schema. Each pass's own schema is stated at
+the end of its prompt, which is that pass's own part of the prompt anyway, and
+the answer is validated against it as strictly as before; one code fence around
+the whole answer is tolerated, any other prose is not. The `claude` and custom
+command engines are given their pass's schema as before.
+
 Two details are the difference between a boundary and the appearance of one.
 The trusted reviewer, not the broker child, binds the loopback port and holds
 it for the whole pass: a broker that dies leaves a port nothing else can take,

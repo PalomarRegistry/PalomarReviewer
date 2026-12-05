@@ -8529,6 +8529,7 @@ class RunReviewAccountingTests(unittest.TestCase):
                 prompt_cache_key=engine_execution.prompt_cache_key(
                     policy_commit="a" * 40, model="gpt-5.6-sol"
                 ),
+                schema_in_prompt=True,
             )
             credential_backstop.assert_called_once_with(
                 {}, context="the synthesis review pass"
@@ -8594,6 +8595,7 @@ class RunReviewAccountingTests(unittest.TestCase):
                 reasoning_effort=None,
                 libraries=None,
                 prompt_cache_key=engine_execution.prompt_cache_key(policy_commit="a" * 40, model=None),
+                schema_in_prompt=True,
             )
 
     def test_engine_identity_failure_keeps_the_cli_error_contract(self):
