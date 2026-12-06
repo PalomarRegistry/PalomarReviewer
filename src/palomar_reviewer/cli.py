@@ -1010,6 +1010,50 @@ def check_outcome(result: dict[str, Any]) -> Any:
     return LEGACY_CHECK_OUTCOMES.get(result.get("verdict"))
 
 
+NON_BLOCKING_FAILURE_NOTE = (
+    "The reviewer recorded this check as a warning rather than a failure, and its error "
+    "findings as warnings: every score the check owns is at the level CONTRIBUTING.md "
+    "section 7 calls non-blocking."
+)
+
+
+def without_non_blocking_failure(
+    result: dict[str, Any], step: dict[str, Any], rubric: dict[str, Any]
+) -> dict[str, Any]:
+    """`result` as a warning when it failed a check on scores policy calls non-blocking.
+
+    Section 7 makes a score of 1 or 2 a failed check and lets a non-mandatory
+    dimension at 3 carry a warning without blocking registration. A pass that
+    fails while every score it owns is 3 or more blocks on a finding the
+    policy does not treat as blocking, so it is downgraded here, before any
+    later pass or synthesis sees it. A mandatory-reject score (notability)
+    below the rubric minimum is a failure whatever its value, so such a pass
+    is left alone, as is one that owns no score.
+    """
+    if result.get("outcome") != "failure":
+        return result
+    owned = [
+        result["scores"].get(key)
+        for key in step.get("score_keys") or []
+        if result["scores"].get(key) is not None
+    ]
+    # `mandatory_reject_stop` with the stop forced on asks only whether a
+    # mandatory-reject score this check owns is below the minimum.
+    if not owned or any(score <= 2 for score in owned) or mandatory_reject_stop(
+        result, step, {**rubric, "stop_after_mandatory_reject": True}
+    ):
+        return result
+    return {
+        **result,
+        "outcome": "warning",
+        "findings": [{**item, "severity": "warning"} for item in result["findings"]],
+        "internal_notes": [
+            *result["internal_notes"],
+            {"evidence": "CONTRIBUTING.md section 7", "message": NON_BLOCKING_FAILURE_NOTE},
+        ],
+    }
+
+
 def validate_declaration_coverage(
     result: dict[str, Any], step: dict[str, Any], mechanical: dict[str, Any]
 ) -> None:
@@ -7028,6 +7072,7 @@ def run_review(args: argparse.Namespace) -> int:
         else:
             if result["step"] != step["id"]:
                 raise ReviewerError(f"engine returned step {result['step']!r}, expected {step['id']!r}")
+            result = without_non_blocking_failure(result, step, rubric)
             validate_declaration_coverage(result, step, mechanical)
             validate_description_coverage(result, step, mechanical)
             validate_classification_coverage(result, step, mechanical)

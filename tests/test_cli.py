@@ -2152,6 +2152,67 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
         )
         self.assertIsNone(cli.stopped_review_skips(passes, rubric))
 
+    def test_a_failure_on_non_blocking_scores_becomes_a_warning(self):
+        _synthesis, passes, rubric = self.review_policy_fixture()
+        steps = {step["id"]: step for step in rubric["steps"]}
+        failed = self.step_result("metadata", {"clarity": 3, "provenance": 4}, outcome="failure")
+        failed["findings"].append(
+            {"severity": "warning", "evidence": "metadata evidence", "message": "minor"}
+        )
+        downgraded = cli.without_non_blocking_failure(failed, steps["metadata"], rubric)
+        self.assertEqual(downgraded["outcome"], "warning")
+        self.assertEqual({item["severity"] for item in downgraded["findings"]}, {"warning"})
+        self.assertEqual(
+            [item["message"] for item in downgraded["findings"]],
+            [item["message"] for item in failed["findings"]],
+        )
+        self.assertEqual(downgraded["internal_notes"][:-1], failed["internal_notes"])
+        self.assertEqual(downgraded["internal_notes"][-1]["message"], cli.NON_BLOCKING_FAILURE_NOTE)
+        self.assertEqual(failed["outcome"], "failure", "the engine's result is not mutated")
+        self.assertEqual(
+            cli.without_non_blocking_failure(downgraded, steps["metadata"], rubric), downgraded
+        )
+        # With no failed check left, a neutral review that discloses the warnings is valid.
+        passes[0] = downgraded
+        synthesis = {
+            "outcome": "neutral",
+            "summary": "No blocking problem.",
+            "scores": cli.pass_scores(passes, rubric),
+            "warnings": [item["message"] for result in passes for item in result["findings"]],
+            "requested_changes": [],
+        }
+        validate_synthesis_policy(
+            synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
+        )
+
+    def test_a_failure_on_a_major_or_mandatory_score_stays_a_failure(self):
+        _synthesis, _passes, rubric = self.review_policy_fixture()
+        steps = {step["id"]: step for step in rubric["steps"]}
+        for step, scores in (
+            ("metadata", {"clarity": 2, "provenance": 4}),
+            ("metadata", {"clarity": 4, "provenance": 1}),
+            # Notability is mandatory: below the minimum it fails the check.
+            ("literature_notability", {"notability": 3, "literature": 4}),
+            # A check that owns no score has nothing to read the severity from.
+            ("statement_alignment", {}),
+        ):
+            failed = self.step_result(step, scores, outcome="failure")
+            with self.subTest(step=step, scores=scores):
+                self.assertIs(cli.without_non_blocking_failure(failed, steps[step], rubric), failed)
+        # Literature at 3 with notability at the minimum is not blocking.
+        failed = self.step_result(
+            "literature_notability", {"notability": 4, "literature": 3}, outcome="failure"
+        )
+        self.assertEqual(
+            cli.without_non_blocking_failure(
+                failed, steps["literature_notability"], rubric
+            )["outcome"],
+            "warning",
+        )
+        for outcome in ("neutral", "warning"):
+            result = self.step_result("metadata", {"clarity": 3, "provenance": 4}, outcome=outcome)
+            self.assertIs(cli.without_non_blocking_failure(result, steps["metadata"], rubric), result)
+
     def test_a_rubric_stop_flag_must_be_a_boolean(self):
         _synthesis, _passes, rubric = self.stopped_review_fixture()
         rubric["stop_after_mandatory_reject"] = "yes"
