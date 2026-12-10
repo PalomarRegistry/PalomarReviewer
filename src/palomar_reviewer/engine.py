@@ -187,11 +187,32 @@ def refuse_web_tools(engine: str, *, confidential: bool) -> None:
         )
 
 
+# A JSON escape, or a backslash that does not begin one.
+JSON_ESCAPE_OR_STRAY_BACKSLASH = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def with_stray_backslashes_escaped(text: str) -> str:
+    """`text` with each backslash that does not begin a JSON escape doubled.
+
+    A model that is not held to a structured-output schema sometimes writes
+    TeX such as `\\(` or `\\le` into a string without escaping the backslash,
+    which no JSON parser accepts. Doubling only the backslashes that cannot
+    begin an escape keeps every valid escape as it was and reads the stray ones
+    as the literal backslash the model meant.
+    """
+    return JSON_ESCAPE_OR_STRAY_BACKSLASH.sub(
+        lambda match: match.group(0) if match.group(1) else "\\\\", text
+    )
+
+
 def parse_json(text: str) -> dict[str, Any]:
     """Require the complete stripped engine output to be one JSON object.
 
     One code fence around the whole of it is allowed, since a model that is not
-    held to a structured-output schema sometimes adds one; prose is not.
+    held to a structured-output schema sometimes adds one; prose is not. A
+    backslash that cannot begin a JSON escape is read as a literal backslash
+    (`with_stray_backslashes_escaped`), only when the text does not parse as it
+    is.
     """
     text = text.strip()
     fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", text, re.DOTALL)
@@ -200,7 +221,10 @@ def parse_json(text: str) -> dict[str, Any]:
     try:
         result = json.loads(text)
     except json.JSONDecodeError:
-        raise EngineError("review engine did not return a JSON object") from None
+        try:
+            result = json.loads(with_stray_backslashes_escaped(text))
+        except json.JSONDecodeError:
+            raise EngineError("review engine did not return a JSON object") from None
     if not isinstance(result, dict):
         raise EngineError("review engine did not return a JSON object")
     return result

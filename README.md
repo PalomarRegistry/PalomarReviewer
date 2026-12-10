@@ -875,7 +875,9 @@ union, so a pass can answer in another pass's shape. Codex review passes
 therefore send no structured-output schema. Each pass's own schema is stated at
 the end of its prompt, which is that pass's own part of the prompt anyway, and
 the answer is validated against it as strictly as before; one code fence around
-the whole answer is tolerated, any other prose is not. Without constrained
+the whole answer is tolerated, any other prose is not, and a backslash that cannot
+begin a JSON escape (TeX such as `\(` written into a string) is read as a
+literal backslash when the answer does not parse as it is. Without constrained
 decoding the model can leave out a score key the pass does not own, which the
 schema allows only as null; such a key is filled in as null before validation.
 A missing score the pass owns, or any other missing property, still fails. The

@@ -800,6 +800,24 @@ class EngineExecutionTests(unittest.TestCase):
                 ):
                     engine.parse_json(text)
 
+    def test_a_stray_backslash_in_a_result_string_is_read_as_a_literal_one(self):
+        # A canary's literature_notability answer wrote TeX unescaped.
+        self.assertEqual(
+            engine.parse_json('{"summary": "The bound \\(1 - 3 \\le x\\) holds"}'),
+            {"summary": "The bound \\(1 - 3 \\le x\\) holds"},
+        )
+        # Valid escapes beside a stray one keep their meaning.
+        self.assertEqual(
+            engine.parse_json('{"a": "line\\none \\"q\\" \\\\( \\u00e9 \\%"}'),
+            {"a": 'line\none "q" \\( é \\%'},
+        )
+        # Valid JSON is never rewritten, and the repair makes nothing else parse.
+        self.assertEqual(engine.parse_json('{"a": "\\\\("}'), {"a": "\\("})
+        for text in ('{"a": "\\(" finished', 'note \\( {"a": 1}', '{"a": \\x}'):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(engine.EngineError, "did not return a JSON object"):
+                    engine.parse_json(text)
+
     def test_result_schema_failure_is_a_concise_engine_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
