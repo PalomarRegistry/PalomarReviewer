@@ -13211,6 +13211,25 @@ notes: keep this
         self.assertEqual(repaired["project"]["authors"], ["Ada Lovelace"])
         self.assertEqual(repaired["sources"][0]["relationship"], "formalizes")
 
+    def test_a_repair_accepts_one_to_eight_arxiv_codes(self):
+        state = {
+            "id": "a1b2c3d4e5f6", "repository": "owner/project", "commit": "1" * 40,
+            "repair": {"revision": "a" * 16, "status": "queued"},
+        }
+        codes = ["math.AC", "math.AG", "math.AP", "math.AT",
+                 "math.CA", "math.CO", "math.CT", "math.CV", "math.DG"]
+        for count in (1, 3, 8):
+            with self.subTest(count=count):
+                repair = self.repair()
+                repair["schema_version"] = 2
+                repair["edits"] = [{"field": "classification.arxiv", "value": codes[:count]}]
+                cli._validate_repair(repair, state)
+        repair = self.repair()
+        repair["schema_version"] = 2
+        repair["edits"] = [{"field": "classification.arxiv", "value": codes}]
+        with self.assertRaisesRegex(cli.ReviewerError, "more than eight arXiv"):
+            cli._validate_repair(repair, state)
+
     def test_profile_three_updates_the_public_description_in_canonical_order(self):
         source = """project:
   name: Example

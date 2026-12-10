@@ -3308,8 +3308,9 @@ def _normalized_repair_value(
         return _repair_text(value, field)
     if kind in {"list", "people"}:
         items = _repair_lines(value, field)
-        if complete and field == "classification.arxiv" and len(items) > 2:
-            raise ReviewerError("repair has too many arXiv classifications")
+        # PalomarSubmission's contract allows one to eight arXiv codes.
+        if complete and field == "classification.arxiv" and len(items) > 8:
+            raise ReviewerError("repair has more than eight arXiv classifications")
         if complete and field == "classification.msc2020" and len(items) > 8:
             raise ReviewerError("repair has too many MSC classifications")
         if complete and kind == "list" and len(items) != len(set(items)):
