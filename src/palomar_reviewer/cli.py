@@ -1704,10 +1704,18 @@ def _archive_ruleset_matches(
     other fields remain observable but this one disappears from the response.
     """
     expected = _archive_ruleset_body()
+    # `update_allows_fetch_and_merge` lets a fork's sync move a protected ref.
+    # GitHub keeps it on a fork's ruleset but drops it from a plain
+    # repository's, where it has nothing to allow, so there a bare `update`
+    # rule means the same as the one Palomar wrote. Only an explicit `true`
+    # would loosen it.
     actual_rules = {
         (
             rule.get("type"),
-            (rule.get("parameters") or {}).get("update_allows_fetch_and_merge"),
+            (rule.get("parameters") or {}).get(
+                "update_allows_fetch_and_merge",
+                False if rule.get("type") == "update" else None,
+            ),
         )
         for rule in ruleset.get("rules", [])
         if isinstance(rule, dict)

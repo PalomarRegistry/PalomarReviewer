@@ -739,6 +739,21 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             cli._archive_ruleset_matches(tampered, require_visible_bypass_actors=False)
         )
 
+    def test_a_plain_archive_repository_ruleset_without_the_fork_sync_parameter_matches(self):
+        desired = cli._archive_ruleset_body()
+        # What GitHub returns for the ruleset Palomar wrote on a plain repository.
+        plain = {**desired, "rules": [{"type": "update"}, {"type": "deletion"}]}
+        self.assertTrue(cli._archive_ruleset_matches(plain))
+        self.assertTrue(cli._archive_ruleset_matches(desired))
+        for rules in (
+            [{"type": "update", "parameters": {"update_allows_fetch_and_merge": True}},
+             {"type": "deletion"}],
+            [{"type": "update"}],
+            [{"type": "deletion"}],
+        ):
+            with self.subTest(rules=rules):
+                self.assertFalse(cli._archive_ruleset_matches({**desired, "rules": rules}))
+
     def test_archive_creator_drops_to_the_organization_write_role(self):
         fork = "PalomarArchive/example--fixture"
         metadata = [
