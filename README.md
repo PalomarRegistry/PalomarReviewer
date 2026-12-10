@@ -613,8 +613,8 @@ itself is pinned with `--match-head-commit`.
 A confidential submission's runs are in the private
 `PalomarRegistry/PalomarConfidentialRuns`, and the reviewer dispatches its
 `render.yml` and downloads its verification and render artifacts with the same
-reviewer credential (`PALOMAR_GITHUB_TOKEN` in PalomarSubmissionState's
-workflows). That credential therefore also needs `Actions: read and write` on
+reviewer credential (the **Palomar Registrar** App installation token that
+PalomarSubmissionState's workflows mint). That credential therefore also needs `Actions: read and write` on
 `PalomarConfidentialRuns`.
 
 `PalomarArchive` and its `PalomarArchivist` machine account are operator-created
