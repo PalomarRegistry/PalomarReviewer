@@ -9630,7 +9630,28 @@ def submissions_needing_work() -> tuple[
                 elif _before_now(record.get("registration_retry_after")):
                     to_register.append(record)
     order = lambda rows: sorted(rows, key=lambda row: (row.get("created_at") or "", row["id"]))  # noqa: E731
-    return (order(to_review), order(to_register), order(to_finalize), order(exhausted), order(cooling))
+    # Registrations wait in the order their submitters asked for them. Ordered
+    # by creation, an old submission that consented today went ahead of every
+    # newer one that had been waiting for days.
+    consented = lambda rows: sorted(rows, key=_registration_queue_key)  # noqa: E731
+    return (
+        order(to_review), consented(to_register), consented(to_finalize),
+        order(exhausted), order(cooling),
+    )
+
+
+def _registration_queue_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    """When the submitter consented, falling back to when they submitted.
+
+    Consent the server recorded before it stamped the time has no instant, so
+    it is taken to be as old as the submission, which places it no later than
+    it could really have been given.
+    """
+    consented_at = row.get("registration_consent_at")
+    created_at = row.get("created_at") or ""
+    if not isinstance(consented_at, str) or not consented_at:
+        consented_at = created_at
+    return (consented_at, created_at, row["id"])
 
 
 def ingest_reporting_queue(root: Path) -> int:

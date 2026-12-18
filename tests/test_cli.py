@@ -8253,6 +8253,26 @@ class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
             cli.auto(self.opts())
         self.assertEqual(registered.call_args.args[0].submission, owner["id"])
 
+    def test_registrations_are_queued_by_when_consent_was_given(self):
+        """Ordered by creation, a months-old submission that consented today
+        went ahead of every newer one that had waited for days."""
+        old_but_late = self.row(
+            "aaaaaaaaaaaa", status="review-ready", registration_consent=True,
+            created_at="2026-09-10T00:00:00Z", registration_consent_at="2026-12-16T21:00:00Z",
+        )
+        new_but_early = self.row(
+            "bbbbbbbbbbbb", status="review-ready", registration_consent=True,
+            created_at="2026-12-10T00:00:00Z", registration_consent_at="2026-12-13T22:00:00Z",
+        )
+        unstamped = self.row(
+            "cccccccccccc", status="review-ready", registration_consent=True,
+            created_at="2026-12-01T00:00:00Z",
+        )
+        self.assertEqual(
+            self.split(old_but_late, new_but_early, unstamped),
+            [[], ["cccccccccccc", "bbbbbbbbbbbb", "aaaaaaaaaaaa"], []],
+        )
+
     def test_a_registration_in_backoff_does_not_block_the_next_one(self):
         cooling = self.row(
             "aaaaaaaaaaaa", status="review-ready", registration_consent=True,
