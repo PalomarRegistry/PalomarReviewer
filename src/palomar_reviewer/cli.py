@@ -3504,13 +3504,18 @@ def _keeps_report(record: Any) -> bool:
 
 
 def _report_recoverable(record: dict[str, Any], now: dt.datetime) -> bool:
-    """Whether the review packet, the last copy to expire, can still exist."""
+    """Whether the review packet, the last copy to expire, can still exist.
+
+    A record without a readable `review_started_at` is tried anyway: its
+    verification run's artifact may well be alive, and if it is not, the
+    packet search refuses it and it is counted as expired.
+    """
     try:
         started = dt.datetime.strptime(
             str(record.get("review_started_at")), "%Y-%m-%dT%H:%M:%SZ"
         ).replace(tzinfo=dt.UTC)
     except ValueError:
-        return False
+        return True
     return (now - started).total_seconds() < KEEP_REPORTS_HORIZON_SECONDS
 
 
