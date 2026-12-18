@@ -6781,6 +6781,45 @@ class MechanicalReportContractTests(unittest.TestCase):
         self.assertIn("mechanical-report-a1b2c3d4e5f6", calls[0])
         self.assertNotIn("mechanical-report", calls[0])
 
+    def test_an_expired_artifact_is_reported_as_needing_re_verification(self):
+        """GitHub deletes run artifacts when their retention ends. That is not
+        a transient failure, and saying so generically hid why registration
+        could never succeed."""
+        def expired(args, **_kwargs):
+            return SimpleNamespace(
+                returncode=1, stdout="", stderr="no valid artifacts found to download"
+            )
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            cli, "run", side_effect=expired
+        ):
+            with self.assertRaises(cli.MechanicalReportExpired) as raised:
+                cli.download_mechanical_artifact(
+                    101, "a1b2c3d4e5f6", Path(directory) / "download",
+                )
+        error = raised.exception
+        self.assertIsInstance(error, cli.DeterministicRegistrationError)
+        self.assertEqual(error.run_id, 101)
+        self.assertEqual(
+            error.run_url, "https://github.com/PalomarRegistry/PalomarSubmission/actions/runs/101"
+        )
+        self.assertTrue(str(error).startswith("Needs re-verification"))
+        self.assertLessEqual(len(cli._failure_detail(error)), cli.FAILURE_DETAIL_LIMIT)
+        self.assertTrue(cli._failure_detail(error).endswith(f"({error.run_url})"))
+
+    def test_a_refused_download_is_not_mistaken_for_an_expired_artifact(self):
+        def refused(args, **_kwargs):
+            return SimpleNamespace(returncode=1, stdout="", stderr="HTTP 403: rate limit")
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            cli, "run", side_effect=refused
+        ):
+            with self.assertRaises(ReviewerError) as raised:
+                cli.download_mechanical_artifact(
+                    101, "a1b2c3d4e5f6", Path(directory) / "download",
+                )
+        self.assertNotIsInstance(raised.exception, cli.MechanicalReportExpired)
+
     def test_the_submission_scoped_artifact_is_returned(self):
         calls = []
 
@@ -7549,6 +7588,37 @@ class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
         self.assertIsNotNone(retrying["registration_retry_after"])
         self.assertEqual(paused["status"], "registration-paused")
 
+    def test_an_expired_report_pauses_at_once_saying_it_needs_re_verification(self):
+        error = cli.MechanicalReportExpired(
+            "Needs re-verification: gone (https://example.test/runs/1)",
+            run_id=1, run_url="https://example.test/runs/1",
+        )
+        with mock.patch.object(cli, "put_state"):
+            paused = cli.record_registration_failure(
+                {"id": "a" * 12, "status": "review-ready", "events": []},
+                error, deterministic=True, count_attempt=True,
+            )
+        self.assertEqual(paused["status"], "registration-paused")
+        self.assertEqual(paused["registration_attempts"], 1)
+        self.assertEqual(paused["registration_failure"]["attempts"], 1)
+        self.assertEqual(paused["registration_failure"]["category"], "deterministic")
+        self.assertTrue(paused["registration_error"].startswith("Needs re-verification"))
+        self.assertIn("re-verification", paused["events"][-1]["note"])
+
+    def test_a_failure_before_the_attempt_was_counted_still_counts_toward_the_limit(self):
+        """A download that failed before `begin_registration` was recorded with
+        zero attempts, which State rejects, and retried every backoff for ever."""
+        state = {"id": "a" * 12, "status": "review-ready", "events": []}
+        with mock.patch.object(cli, "put_state"):
+            for expected in range(1, cli.REGISTRATION_ATTEMPT_LIMIT + 1):
+                state = cli.record_registration_failure(
+                    state, ReviewerError("GitHub unavailable"),
+                    deterministic=False, count_attempt=True,
+                )
+                self.assertEqual(state["registration_attempts"], expected)
+                self.assertEqual(state["registration_failure"]["attempts"], expected)
+        self.assertEqual(state["status"], "registration-paused")
+
     def test_operator_retry_requeues_before_unpausing_and_retains_legacy_attempt(self):
         submission_id = "a1b2c3d4e5f6"
         state = {
@@ -8155,6 +8225,26 @@ class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
         began.assert_not_called()
         self.assertEqual(recorded.call_args.args[1], "verification-error")
         self.assertIsNone(recorded.call_args.kwargs["review_retry_after"])
+
+    def test_a_registration_failing_before_its_attempt_is_counted_is_counted_once(self):
+        for counted_by_register in (False, True):
+            with self.subTest(counted_by_register=counted_by_register):
+                before = self.row("aaaaaaaaaaaa", status="review-ready",
+                                  registration_consent=True, registration_attempts=1)
+                after = {**before, "registration_attempts": 2} if counted_by_register else before
+                with (
+                    mock.patch.object(cli, "open_index", return_value={"open": [before["id"]]}),
+                    mock.patch.object(cli, "submission_state", side_effect=[before, after]),
+                    mock.patch.object(cli, "register", side_effect=cli.MechanicalReportExpired(
+                        "Needs re-verification", run_id=1, run_url="https://example.test/1",
+                    )),
+                    mock.patch.object(cli, "record_registration_failure") as recorded,
+                ):
+                    self.assertEqual(cli.auto(self.opts()), 1)
+                self.assertTrue(recorded.call_args.kwargs["deterministic"])
+                self.assertEqual(
+                    recorded.call_args.kwargs["count_attempt"], not counted_by_register
+                )
 
     def test_a_failure_after_the_database_pr_exists_stays_on_finalization_recovery(self):
         before = self.row("aaaaaaaaaaaa", status="review-ready", registration_consent=True)

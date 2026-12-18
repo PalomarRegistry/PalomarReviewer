@@ -43,6 +43,7 @@ from . import usage as usage_accounting
 from .errors import (
     AlreadyRegisteredError,
     DeterministicRegistrationError,
+    MechanicalReportExpired,
     RegistrationDeferred,
     RenderPending,
     RenderRequestError,
@@ -2871,6 +2872,19 @@ def ensure_challenge_renderable(
     return cached_report, cached_bundle
 
 
+# What `gh run download` says when the named artifact no longer exists, which
+# for a completed run means its retention ended. Anything else (a refused
+# credential, a network failure) is not evidence that the artifact is gone.
+ARTIFACT_GONE_MARKERS = (
+    "no artifact matches", "no artifacts found", "no valid artifacts found to download",
+)
+
+
+def artifact_gone(detail: str) -> bool:
+    lowered = detail.lower()
+    return any(marker in lowered for marker in ARTIFACT_GONE_MARKERS)
+
+
 def restore_reviewed_render(
     work: Path, mechanical: dict[str, Any], receipt: dict[str, Any],
     *, state: dict[str, Any] | None = None,
@@ -2917,9 +2931,7 @@ def restore_reviewed_render(
     ], check=False)
     if downloaded.returncode:
         detail = (downloaded.stderr or downloaded.stdout or "artifact unavailable")[-1500:]
-        if any(marker in detail.lower() for marker in (
-            "no artifact matches", "no artifacts found", "no valid artifacts found to download"
-        )):
+        if artifact_gone(detail):
             print(
                 "Reviewed render artifact has expired; rebuilding the same accepted source.", file=sys.stderr
             )
@@ -3007,6 +3019,17 @@ def download_mechanical_artifact(
     if proc.returncode == 0 and report_path.is_file() and not report_path.is_symlink():
         return report_path
     detail = (proc.stderr or proc.stdout).strip() or "artifact is missing or expired"
+    if proc.returncode and artifact_gone(detail):
+        run_url = f"https://github.com/{repository}/actions/runs/{run_id}"
+        raise MechanicalReportExpired(
+            "Needs re-verification: the mechanical report of the verification run has "
+            "expired, so the reviewed evidence can no longer be read. Palomar operators "
+            "must recover that evidence for this submission and then requeue its "
+            "registration; the submitter does not need to change anything "
+            f"({run_url})",
+            run_id=run_id,
+            run_url=run_url,
+        )
     raise ReviewerError(f"could not download trusted mechanical report artifact: {detail}")
 
 
@@ -4791,6 +4814,18 @@ def begin_registration(state: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _registration_attempt_counted(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Whether a failed registration got as far as counting its attempt.
+
+    `before` is the record as the pass found it and `after` as it was reread
+    once the attempt failed; `begin_registration` is the only thing between
+    them that raises the count.
+    """
+    return int(after.get("registration_attempts") or 0) > int(
+        before.get("registration_attempts") or 0
+    )
+
+
 def _failure_detail(error: Exception) -> str:
     """Keep the run an operator has to open, whatever else is truncated.
 
@@ -4811,10 +4846,22 @@ def _failure_detail(error: Exception) -> str:
 
 
 def record_registration_failure(
-    state: dict[str, Any], error: Exception, *, deterministic: bool
+    state: dict[str, Any], error: Exception, *, deterministic: bool,
+    count_attempt: bool = False,
 ) -> dict[str, Any]:
-    """Back off a transient failure or pause one that needs an operator."""
+    """Back off a transient failure or pause one that needs an operator.
+
+    `count_attempt` is for a failure that came before `begin_registration`
+    counted the attempt, such as a report that could not be downloaded.
+    Uncounted, such a failure was recorded with zero attempts, which State
+    validation rejects, and it never reached the attempt limit: it retried
+    every backoff for ever, taking a registration slot each time.
+    """
     attempts = int(state.get("registration_attempts") or 0)
+    counted: dict[str, Any] = {}
+    if count_attempt:
+        attempts += 1
+        counted["registration_attempts"] = attempts
     detail = _failure_detail(error) or error.__class__.__name__
     category = "deterministic" if deterministic else "transient"
     failure = {
@@ -4828,10 +4875,15 @@ def record_registration_failure(
         paused = advance_state(
             state,
             "registration-paused",
-            "Registration needs operator attention",
+            (
+                "Registration needs re-verification: the verification report has expired"
+                if isinstance(error, MechanicalReportExpired)
+                else "Registration needs operator attention"
+            ),
             registration_error=detail,
             registration_failure=failure,
             registration_retry_after=None,
+            **counted,
         )
         return _release_paused_allocation(paused)
     return advance_state(
@@ -4841,6 +4893,7 @@ def record_registration_failure(
         registration_error=detail,
         registration_failure=failure,
         registration_retry_after=utc_after(REGISTRATION_RETRY_BACKOFF_SECONDS),
+        **counted,
     )
 
 
@@ -11098,7 +11151,10 @@ def auto(args: argparse.Namespace) -> int:
                 # Something about this submission is already public, so it is
                 # not simply a duplicate: leave the decision to an operator.
                 failures += 1
-                record_registration_failure(fresh, error, deterministic=True)
+                record_registration_failure(
+                    fresh, error, deterministic=True,
+                    count_attempt=not _registration_attempt_counted(record, fresh),
+                )
                 advanced += 1
         except SubmitterRenderabilityError as error:
             log_record_failure(
@@ -11131,6 +11187,7 @@ def auto(args: argparse.Namespace) -> int:
                     fresh,
                     error,
                     deterministic=isinstance(error, DeterministicRegistrationError),
+                    count_attempt=not _registration_attempt_counted(record, fresh),
                 )
                 advanced += 1
         finally:

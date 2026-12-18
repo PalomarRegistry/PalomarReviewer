@@ -24,6 +24,26 @@ class AlreadyRegisteredError(DeterministicRegistrationError):
         self.registration_id = registration_id
 
 
+class MechanicalReportExpired(DeterministicRegistrationError):
+    """The verification run's mechanical-report artifact no longer exists.
+
+    GitHub deletes a run's artifacts once their retention ends, and a run older
+    than 30 days cannot be re-run to make them again. Registration has to read
+    the exact report the review was bound to, so retrying cannot help: the
+    evidence has to be recovered by an operator. Raised only when GitHub says
+    the artifact is gone, never for a refused or failed download.
+
+    This is the one place an expired report surfaces, so a later recovery path
+    (for example a preserved copy whose bytes match the digest the review
+    recorded) can catch it in `mechanical_report` without touching callers.
+    """
+
+    def __init__(self, message: str, *, run_id: int, run_url: str) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.run_url = run_url
+
+
 class SourceUnavailableError(DeterministicRegistrationError):
     """GitHub confirms the submitted source repository can no longer be read.
 
