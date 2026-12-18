@@ -3237,8 +3237,16 @@ def trusted_verification_run(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def mechanical_report(
-    state: dict[str, Any], download_root: Path
+    state: dict[str, Any], download_root: Path, *, allow_preserved: bool = False,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """The verification run's mechanical report, checked against that run.
+
+    `allow_preserved` is for registration only: when the run's own artifact
+    has expired, the copy the delivered review was made from may be read back
+    from the State review run that made it (`preserved_mechanical_report`).
+    The report is then checked against the verification run exactly as a
+    downloaded one is.
+    """
     submission_id = state["id"]
     if state.get("registry_correction"):
         run_data = trusted_submission_run(state, mode="correction")
@@ -3249,10 +3257,15 @@ def mechanical_report(
         # Preserve the ordinary call boundary; tests and operator tooling mock
         # this wrapper to audit full-verification ancestry and artifact trust.
         run_data = trusted_verification_run(state)
-        report_path = download_mechanical_artifact(
-            run_data["databaseId"], submission_id, download_root,
-            **confidential_repository(state),
-        )
+        try:
+            report_path = download_mechanical_artifact(
+                run_data["databaseId"], submission_id, download_root,
+                **confidential_repository(state),
+            )
+        except MechanicalReportExpired as expired:
+            if not allow_preserved or confidential_mode.is_confidential(state):
+                raise
+            report_path = preserved_mechanical_report(state, expired, download_root)
     try:
         report = load_json(report_path)
     except (OSError, json.JSONDecodeError) as error:
@@ -3261,6 +3274,124 @@ def mechanical_report(
         raise ReviewerError("trusted mechanical report artifact must be a JSON object")
     validate_trusted_mechanical_artifact(report, state, run_data)
     return report, str(run_data["url"]), run_data
+
+
+# The State workflow whose review packets hold the workspace a review was made
+# from. Only a run of this file on main is trusted to have written one.
+STATE_REVIEW_WORKFLOW_PATH = ".github/workflows/reviewer.yml"
+# How far before a review started the run that made it may have been created:
+# up to six hours running (reviewer.yml's timeout) after as long again pending
+# behind the run before it, with room to spare.
+STATE_REVIEW_RUN_SEARCH_SECONDS = 24 * 60 * 60
+
+
+def _state_review_runs(started_at: str) -> list[dict[str, Any]]:
+    """Trusted State review runs that were running when a review started."""
+    try:
+        started = dt.datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
+    except (TypeError, ValueError):
+        return []
+    earliest = (started - dt.timedelta(seconds=STATE_REVIEW_RUN_SEARCH_SECONDS)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    listed = json.loads(gh([
+        "api",
+        f"repos/{STATE_REPO}/actions/workflows/{REVIEW_WORKFLOW}/runs"
+        f"?branch=main&created={earliest}..{started_at}&per_page=100",
+    ]))
+    runs = []
+    for item in listed.get("workflow_runs") or []:
+        if not isinstance(item, dict):
+            continue
+        began, ended = item.get("run_started_at"), item.get("updated_at")
+        if (
+            item.get("path") == STATE_REVIEW_WORKFLOW_PATH
+            and item.get("head_branch") == "main"
+            and item.get("event") in {"schedule", "workflow_dispatch"}
+            and (item.get("repository") or {}).get("full_name") == STATE_REPO
+            and (item.get("head_repository") or {}).get("full_name") == STATE_REPO
+            and isinstance(item.get("id"), int)
+            and isinstance(began, str) and isinstance(ended, str)
+            and began <= started_at <= ended
+        ):
+            runs.append(item)
+    return runs
+
+
+def _packet_text(directory: Path, name: str) -> str | None:
+    path = directory / name
+    if path.is_symlink() or not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8").strip()
+
+
+def preserved_mechanical_report(
+    state: dict[str, Any], expired: MechanicalReportExpired, download_root: Path
+) -> Path:
+    """The report a delivered review was made from, kept by the run that made it.
+
+    Each State review run keeps the workspace of every review it made as its
+    review-packets artifact: the downloaded mechanical report, the digest of
+    its bytes, the run it came from, and the digest of the review delivered.
+    That run is trusted because it is reviewer.yml on State's main, the same
+    job that wrote the delivered review. A copy is accepted only if, in that
+    one packet, the review digest is the one the submitter consented to, the
+    report came from the verification run whose artifact expired, and the
+    report's bytes match the digest recorded beside them. Anything less
+    re-raises the expiry, so the registration pauses as it would have.
+
+    The packets expire too (after 90 days), so this recovers a report only
+    while the review run's artifact still exists.
+    """
+    submission_id = state["id"]
+    review_digest = state.get("review_sha256")
+    started_at = state.get("review_started_at")
+    if (
+        not isinstance(review_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", review_digest)
+        or state.get("registration_consent_review_sha256") != review_digest
+        or not isinstance(started_at, str)
+    ):
+        raise expired
+    for review_run in _state_review_runs(started_at):
+        run_id = review_run["id"]
+        destination = download_root.parent / f"preserved-review-packets-{run_id}"
+        if destination.exists():
+            shutil.rmtree(destination)
+        destination.mkdir(parents=True)
+        downloaded = run([
+            "gh", "run", "download", str(run_id), "--repo", STATE_REPO,
+            "--name", f"review-packets-{run_id}", "--dir", str(destination),
+        ], check=False, timeout=1800)
+        packet = destination / submission_id
+        try:
+            if downloaded.returncode or packet.is_symlink() or not packet.is_dir():
+                continue
+            report = packet / "mechanical-report.json"
+            if (
+                _packet_text(packet, "review-sha256") != review_digest
+                or _packet_text(packet, "mechanical-report-url") != expired.run_url
+                or report.is_symlink()
+                or not report.is_file()
+                or _packet_text(packet, "mechanical-report-bytes-sha256") != sha256_file(report)
+            ):
+                continue
+            if download_root.exists():
+                shutil.rmtree(download_root)
+            download_root.mkdir(parents=True)
+            kept = download_root / "mechanical-report.json"
+            shutil.copyfile(report, kept)
+            if sha256_file(kept) != sha256_file(report):
+                raise ReviewerError("preserved mechanical report changed while it was copied")
+        finally:
+            shutil.rmtree(destination, ignore_errors=True)
+        print(
+            f"{submission_id}: the verification report has expired; using the copy kept by "
+            f"review run https://github.com/{STATE_REPO}/actions/runs/{run_id}, whose bytes "
+            "match the digest that run recorded"
+        )
+        return kept
+    raise expired
 
 
 DIAGNOSTICS_SCHEMA_VERSION = 1
@@ -5987,6 +6118,7 @@ def prepare_workspace(
     *,
     root: Path,
     policy_ref: str,
+    allow_preserved_report: bool = False,
 ) -> tuple[Path, dict[str, Any], dict[str, Any], str]:
     state = submission_state(submission_id)
     if state is None:
@@ -6000,7 +6132,9 @@ def prepare_workspace(
     work = submission_workspace(root, submission_id, state)
     work.mkdir(parents=True, exist_ok=True)
     download_root = work / "mechanical-download"
-    mechanical, report_url, run_data = mechanical_report(state, download_root)
+    mechanical, report_url, run_data = mechanical_report(
+        state, download_root, allow_preserved=allow_preserved_report
+    )
     correction_review = apply_registry_correction_metadata(mechanical)
     source_info = mechanical["source"]
     if mechanical["submission"]["submission_id"] != submission_id:
@@ -8574,6 +8708,7 @@ def register(args: argparse.Namespace) -> int:
             args.submission,
             root=root,
             policy_ref=str(review.get("policy_commit", "main")),
+            allow_preserved_report=True,
         )
     # The archived copy is the one anyone can read, so it is the redacted one,
     # and it is checked against the schema that describes what is served
