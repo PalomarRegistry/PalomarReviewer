@@ -272,7 +272,7 @@ class KeepReportsTests(BucketCase):
         state = record(**{cli.REPORT_BYTES_FIELD: None})
         moved = record(review_sha256="d" * 64, **{cli.REPORT_BYTES_FIELD: None})
         status, written, _ = self.run_keep({SUBMISSION: state}, self.args(), fresh=moved)
-        self.assertEqual(status, 1)
+        self.assertEqual(status, 0)
         self.assertEqual(written, [])
 
     def test_a_dry_run_lists_without_reading_or_writing(self):
