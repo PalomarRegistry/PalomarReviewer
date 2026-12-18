@@ -81,6 +81,7 @@ jobs:
           "$runtime_env/bin/palomar-review" rebuild-queue --help >/dev/null
           "$runtime_env/bin/palomar-review" doctor --help >/dev/null
           "$runtime_env/bin/palomar-review" star-registered --help >/dev/null
+          "$runtime_env/bin/palomar-review" keep-reports --help >/dev/null
           mkdir -m 700 "$codex_runtime"
           install -m 0644 runtime/codex-package.json "$codex_runtime/package.json"
           install -m 0644 runtime/codex-package-lock.json "$codex_runtime/package-lock.json"
