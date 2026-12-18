@@ -55,6 +55,7 @@ from .errors import (
 STATE_REPO = "PalomarRegistry/PalomarSubmissionState"
 # Records read per GraphQL request. A record is at most a few tens of kilobytes.
 STATE_BATCH_SIZE = 50
+STATE_BRANCH_RACE_ATTEMPTS = 6
 STATE_READ_RETRY_SECONDS = (2, 5)
 POLICY_REPO = "PalomarRegistry/PalomarPolicy"
 DATABASE_REPO = "PalomarRegistry/PalomarDatabase"
@@ -83,6 +84,24 @@ MAX_PASSES = 5
 # a submission that nothing was wrong with.
 REVIEW_RETRY_BACKOFF_SECONDS = 1800
 REGISTRATIONS_PER_PASS = 1
+# Registration has its own job (`auto --lane registration`), one run at a time
+# in its own concurrency group, so that a registration never waits behind
+# three reviews and a review never waits behind a registration. It loops
+# through consented submissions for REGISTRATION_PASS_SECONDS, then asks for
+# the next run. Its chain may be longer than a review chain because it spends
+# no model credit: each link is bounded by progress, and the schedule picks up
+# whatever a broken chain leaves.
+REGISTRATION_WORKFLOW = "registration.yml"
+MAX_REGISTRATION_PASSES = 24
+REGISTRATION_PASS_SECONDS = 40 * 60
+# The job's GitHub App installation token is minted just before the pass and
+# lives one hour. A registration is started only while this much of it is
+# left, and every wait inside one stops this margin short of its expiry, so no
+# write is ever attempted with a dead credential.
+REGISTRATION_CREDENTIAL_SECONDS = 55 * 60
+REGISTRATION_START_RESERVE_SECONDS = 12 * 60
+REGISTRATION_CREDENTIAL_MARGIN_SECONDS = 2 * 60
+AUTO_LANES = ("all", "review", "registration")
 REGISTRATION_ATTEMPT_LIMIT = 3
 REGISTRATION_RETRY_BACKOFF_SECONDS = 1800
 REGISTRATION_WAIT_SECONDS = 1800
@@ -2971,7 +2990,10 @@ def registration_render_result(
         if restored is not None:
             return restored
     try:
-        return ensure_challenge_renderable(work, mechanical, state=state)
+        return ensure_challenge_renderable(
+            work, mechanical, state=state,
+            wait_seconds=int(getattr(args, "render_wait_seconds", None) or RENDER_WAIT_SECONDS),
+        )
     except SubmitterRenderabilityError as error:
         if prior_renderability is None:
             raise
@@ -4270,7 +4292,11 @@ def put_state(path: str, value: Any, message: str, blob_sha: str | None = None) 
     # A content-SHA mismatch, ambiguous network failure, or other 409 must
     # escape: rereading a new SHA here would overwrite concurrent consent or
     # withdrawal rather than detecting it.
-    for attempt in range(4):
+    #
+    # Two jobs write State now (reviews and registrations), beside the server,
+    # so the branch moves more often; six tries spread over about eight
+    # seconds outlast a burst of unrelated commits.
+    for attempt in range(STATE_BRANCH_RACE_ATTEMPTS):
         try:
             written = gh(command)
             return written.strip() or None
@@ -4278,7 +4304,7 @@ def put_state(path: str, value: Any, message: str, blob_sha: str | None = None) 
             branch_conflict = re.search(
                 r"is at [0-9a-f]{40} but expected [0-9a-f]{40} \(HTTP 409\)", str(error)
             )
-            if branch_conflict is None or attempt == 3:
+            if branch_conflict is None or attempt == STATE_BRANCH_RACE_ATTEMPTS - 1:
                 raise
             time.sleep(0.25 * 2**attempt)
     raise AssertionError("state write retry limit was not enforced")
@@ -9270,7 +9296,13 @@ def finalize(args: argparse.Namespace) -> int:
     return 0
 
 
-def request_another_pass(depth: int, max_reviews: int) -> bool:
+def request_another_pass(
+    depth: int,
+    max_reviews: int | None,
+    *,
+    workflow: str = REVIEW_WORKFLOW,
+    limit: int = MAX_PASSES,
+) -> bool:
     """Ask for one more pass, because this one left work it never attempted.
 
     Nothing is carried across but the depth: the next pass re-derives its work
@@ -9278,8 +9310,8 @@ def request_another_pass(depth: int, max_reviews: int) -> bool:
     never work. Failure here is deliberately not fatal, because the schedule is
     still behind this and a pass that did its job should not go red.
     """
-    if depth + 1 >= MAX_PASSES:
-        print(f"::warning::not asking for another pass: {MAX_PASSES} passes is the limit "
+    if depth + 1 >= limit:
+        print(f"::warning::not asking for another pass: {limit} passes is the limit "
               "from a single trigger, so the rest waits for the schedule")
         return False
     token = os.environ.get("PALOMAR_SELF_DISPATCH_TOKEN", "").strip()
@@ -9288,13 +9320,11 @@ def request_another_pass(depth: int, max_reviews: int) -> bool:
         return False
     environment = os.environ.copy()
     environment["GH_TOKEN"] = token
+    fields = ["-f", f"depth={depth + 1}"]
+    if max_reviews is not None:
+        fields += ["-f", f"max_reviews={max_reviews}"]
     result = run(
-        [
-            "gh", "workflow", "run", REVIEW_WORKFLOW,
-            "--repo", STATE_REPO, "--ref", "main",
-            "-f", f"depth={depth + 1}",
-            "-f", f"max_reviews={max_reviews}",
-        ],
+        ["gh", "workflow", "run", workflow, "--repo", STATE_REPO, "--ref", "main", *fields],
         check=False,
         env=environment,
     )
@@ -9302,7 +9332,7 @@ def request_another_pass(depth: int, max_reviews: int) -> bool:
         detail = (result.stderr or result.stdout or "").strip()[:400]
         print(f"::warning::could not ask for another pass: {detail}")
         return False
-    print(f"asked for pass {depth + 2} of at most {MAX_PASSES}")
+    print(f"asked for pass {depth + 2} of at most {limit}")
     return True
 
 
@@ -11173,6 +11203,243 @@ def upgrade_repair_failures(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+class RegistrationOutcome:
+    """What one registration attempt did, for the pass that made it."""
+
+    def __init__(self) -> None:
+        self.advanced = False
+        self.failed = False
+        self.deferred = False
+
+
+def register_one(
+    record: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    wait_seconds: Callable[[], float],
+    render_wait_seconds: int = RENDER_WAIT_SECONDS,
+) -> RegistrationOutcome:
+    """Register one consented submission and finish it if its checks pass.
+
+    `wait_seconds` is asked, once the change is open, how long to wait for
+    the database's checks, and `render_wait_seconds` bounds a render rebuild,
+    so the caller can keep both inside the credential it was given. Every
+    failure is settled here against a freshly read record; nothing is raised.
+    """
+    outcome = RegistrationOutcome()
+    print(f"::group::Register {record['id']}", flush=True)
+    try:
+        register(argparse.Namespace(
+            submission=record["id"],
+            work_dir=args.work_dir,
+            render_result=None,
+            render_wait_seconds=render_wait_seconds,
+            dry_run=False,
+            count_attempt=True,
+        ))
+        # The change the registration just opened is the only thing between
+        # the submitter and a registered record, and until now the only
+        # thing that noticed was the next scheduled pass. Finishing it here
+        # is what lets the schedule be a backstop rather than the clock; the
+        # recovery arm below still picks it up if this job dies first.
+        outcome.advanced = True
+        fresh = submission_state(record["id"])
+        if fresh is not None and fresh.get("registration_pr"):
+            advance_registration(fresh, wait_seconds())
+    except RegistrationDeferred as error:
+        log_record_failure(
+            record, "registration", error, f"registration deferred for {record['id']}: {error}",
+        )
+        outcome.deferred = True
+    except AlreadyRegisteredError as error:
+        log_record_failure(
+            record, "registration", error,
+            f"registration refused for {record['id']}: {error}", file=sys.stderr,
+        )
+        fresh = submission_state(record["id"])
+        if (
+            fresh is not None
+            and fresh.get("status") == "review-ready"
+            and fresh.get("registration_consent") is True
+            and not fresh.get("registration_pr")
+            and not registration_checkpoint.public_identity_uses(fresh)
+        ):
+            record_already_registered(fresh, error)
+            outcome.advanced = True
+        elif fresh is not None and fresh.get("status") == "review-ready":
+            # Something about this submission is already public, so it is
+            # not simply a duplicate: leave the decision to an operator.
+            outcome.failed = True
+            record_registration_failure(
+                fresh, error, deterministic=True,
+                count_attempt=not _registration_attempt_counted(record, fresh),
+            )
+            outcome.advanced = True
+    except SubmitterRenderabilityError as error:
+        log_record_failure(
+            record, "renderability check", error,
+            f"renderability check failed for {record['id']}: {error}", file=sys.stderr,
+        )
+        fresh = recovery_state(record["id"])
+        if (
+            fresh is not None
+            and fresh.get("status") == "review-ready"
+            and fresh.get("registration_consent") is True
+            and not fresh.get("registration_pr")
+        ):
+            record_renderability_failure(fresh, error)
+            outcome.advanced = True
+    except Exception as error:
+        outcome.failed = True
+        log_record_failure(
+            record, "registration", error,
+            f"error: registration of {record['id']} failed: {error}", file=sys.stderr,
+        )
+        fresh = recovery_state(record["id"])
+        if (
+            fresh is not None
+            and fresh.get("status") == "review-ready"
+            and fresh.get("registration_consent") is True
+            and not fresh.get("registration_pr")
+        ):
+            record_registration_failure(
+                fresh,
+                error,
+                deterministic=isinstance(error, DeterministicRegistrationError),
+                count_attempt=not _registration_attempt_counted(record, fresh),
+            )
+            outcome.advanced = True
+    finally:
+        print("::endgroup::", flush=True)
+    return outcome
+
+
+def _registrable_now(record: dict[str, Any] | None) -> bool:
+    """Whether a freshly read record is still one the registration lane starts.
+
+    The same test `submissions_needing_work` applies to put it in
+    `to_register`, repeated because a long pass reaches the end of its list
+    many minutes after reading it.
+    """
+    return bool(
+        record is not None
+        and not record.get("registered_entry")
+        and record.get("status") == "review-ready"
+        and record.get("visibility", "public") == "public"
+        and record.get("registration_consent") is True
+        and not record.get("registration_pr")
+        and _before_now(record.get("registration_retry_after"))
+        and not _delivered_review_needs_rerun(record)
+    )
+
+
+def auto_registrations(args: argparse.Namespace) -> int:
+    """The registration job: finalize and register consented submissions.
+
+    One submission at a time, in consent order, for up to `--pass-seconds`,
+    then ask for the next run. Each registration still takes the allocation
+    lock, which stays the only authority on identifiers; the job's own
+    concurrency group keeps a second run from opening a database change that
+    would make this one's fall behind main.
+
+    The job's credential is an App installation token minted just before this
+    step, and it lives an hour. `--credential-seconds` says how long it has:
+    nothing is started with less than REGISTRATION_START_RESERVE_SECONDS of
+    it left, and the database wait and any render rebuild inside a
+    registration stop REGISTRATION_CREDENTIAL_MARGIN_SECONDS before it ends.
+    """
+    depth = int(getattr(args, "dispatch_depth", 0) or 0)
+    if not 0 <= depth < MAX_REGISTRATION_PASSES:
+        raise ReviewerError(
+            f"dispatch depth {depth} is outside 0..{MAX_REGISTRATION_PASSES - 1}"
+        )
+    budget = getattr(args, "pass_seconds", None)
+    if budget is None:
+        budget = REGISTRATION_PASS_SECONDS
+    credential = getattr(args, "credential_seconds", None)
+    if credential is None:
+        credential = REGISTRATION_CREDENTIAL_SECONDS
+    began = time.monotonic()
+    start_by = began + float(budget)
+    credential_ends = began + float(credential) - REGISTRATION_CREDENTIAL_MARGIN_SECONDS
+    credential_left = lambda: max(0.0, credential_ends - time.monotonic())  # noqa: E731
+    only = set(getattr(args, "only_submission", None) or [])
+    if any(not SUBMISSION_ID_RE.fullmatch(str(name)) for name in only):
+        raise ReviewerError("--only-submission takes submission ids")
+
+    failures = 0
+    advanced = 0
+    registered = 0
+    attempted: set[str] = set()
+    finalized: set[str] = set()
+    left: list[dict[str, Any]] = []
+    spent = lambda: (  # noqa: E731
+        time.monotonic() >= start_by or credential_left() < REGISTRATION_START_RESERVE_SECONDS
+    )
+    while True:
+        if attempted and spent():
+            break  # the next run reads the queue afresh, with a fresh credential
+        _, to_register, to_finalize, _, _ = submissions_needing_work()
+        if only:
+            to_register = [record for record in to_register if record["id"] in only]
+            to_finalize = [record for record in to_finalize if record["id"] in only]
+        for record in to_finalize:
+            if record["id"] in finalized:
+                continue
+            finalized.add(record["id"])
+            try:
+                if advance_registration(record, 0):
+                    advanced += 1
+            except Exception as error:
+                failures += 1
+                log_record_failure(
+                    record, "finalizing", error,
+                    f"error: finalizing {record['id']} failed: {error}", file=sys.stderr,
+                )
+        queue = [record for record in to_register if record["id"] not in attempted]
+        if len(queue) > 1:
+            # As in a review pass: a holder that died with its allocation
+            # durable goes first, or every later entry finds the lock held.
+            ownership = {record["id"]: _registration_owns_lock(record) for record in queue}
+            queue.sort(key=lambda record: not ownership[record["id"]])
+        if not queue:
+            break
+        for position, record in enumerate(queue):
+            if spent():
+                left.extend(queue[position:])
+                break
+            attempted.add(record["id"])
+            fresh = submission_state(record["id"])
+            if not _registrable_now(fresh):
+                continue
+            outcome = register_one(
+                fresh,
+                args,
+                wait_seconds=lambda: min(REGISTRATION_WAIT_SECONDS, credential_left()),
+                render_wait_seconds=int(credential_left()),
+            )
+            advanced += outcome.advanced
+            failures += outcome.failed
+            registered += outcome.advanced and not outcome.failed
+            if outcome.deferred:
+                left.append(fresh)
+        else:
+            continue  # the list is spent: read the queue again for newer consent
+        break
+
+    print(f"registration pass: {len(attempted)} attempted, {registered} advanced without "
+          f"failure, {failures} failed, {len(left)} left, "
+          f"{time.monotonic() - began:.0f}s")
+    if left:
+        print(f"{len(left)} registration(s) left for a later pass: "
+              f"{', '.join(record['id'] for record in left[:50])}")
+    if getattr(args, "self_dispatch", False) and advanced and left:
+        request_another_pass(
+            depth, None, workflow=REGISTRATION_WORKFLOW, limit=MAX_REGISTRATION_PASSES
+        )
+    return 1 if failures else 0
+
+
 def auto(args: argparse.Namespace) -> int:
     """One pass of the loop: advance every live submission as far as it goes.
 
@@ -11183,6 +11450,11 @@ def auto(args: argparse.Namespace) -> int:
     decides to register: a submission reaches that arm only because its
     submitter asked, and that consent is re-read before anything is merged.
     """
+    lane = getattr(args, "lane", None) or "all"
+    if lane not in AUTO_LANES:
+        raise ReviewerError(f"unknown lane {lane!r}")
+    if lane == "registration":
+        return auto_registrations(args)
     depth = int(getattr(args, "dispatch_depth", 0) or 0)
     if not 0 <= depth < MAX_PASSES:
         raise ReviewerError(f"dispatch depth {depth} is outside 0..{MAX_PASSES - 1}")
@@ -11204,6 +11476,13 @@ def auto(args: argparse.Namespace) -> int:
     pass_remaining = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
 
     to_review, to_register, to_finalize, exhausted, cooling = submissions_needing_work()
+    if lane == "review" and (to_register or to_finalize):
+        # The registration job owns every consented record from here on, so
+        # the two jobs never write the same record or contend for one
+        # allocation. This pass neither registers nor finalizes.
+        print(f"leaving {len(to_register)} registration(s) and {len(to_finalize)} "
+              "finalization(s) to the registration job")
+        to_register, to_finalize = [], []
     if len(to_register) > 1:
         # A process may die while its allocation remains durable. Let that
         # submission finish before an earlier queue entry repeatedly discovers
@@ -11265,89 +11544,13 @@ def auto(args: argparse.Namespace) -> int:
             print(f"pass budget too short to register {record['id']}; leaving it")
             unattempted.append(record)
             continue
-        print(f"::group::Register {record['id']}", flush=True)
-        try:
-            register(argparse.Namespace(
-                submission=record["id"],
-                work_dir=args.work_dir,
-                render_result=None,
-                dry_run=False,
-                count_attempt=True,
-            ))
-            # The change the registration just opened is the only thing between
-            # the submitter and a registered record, and until now the only
-            # thing that noticed was the next scheduled pass. Finishing it here
-            # is what lets the schedule be a backstop rather than the clock; the
-            # recovery arm below still picks it up if this job dies first.
-            advanced += 1
-            fresh = submission_state(record["id"])
-            if fresh is not None and fresh.get("registration_pr"):
-                advance_registration(fresh, min(pass_remaining(), REGISTRATION_WAIT_SECONDS))
-        except RegistrationDeferred as error:
-            log_record_failure(
-                record, "registration", error, f"registration deferred for {record['id']}: {error}",
-            )
+        outcome = register_one(
+            record, args, wait_seconds=lambda: min(pass_remaining(), REGISTRATION_WAIT_SECONDS)
+        )
+        advanced += outcome.advanced
+        failures += outcome.failed
+        if outcome.deferred:
             unattempted.append(record)
-        except AlreadyRegisteredError as error:
-            log_record_failure(
-                record, "registration", error,
-                f"registration refused for {record['id']}: {error}", file=sys.stderr,
-            )
-            fresh = submission_state(record["id"])
-            if (
-                fresh is not None
-                and fresh.get("status") == "review-ready"
-                and fresh.get("registration_consent") is True
-                and not fresh.get("registration_pr")
-                and not registration_checkpoint.public_identity_uses(fresh)
-            ):
-                record_already_registered(fresh, error)
-                advanced += 1
-            elif fresh is not None and fresh.get("status") == "review-ready":
-                # Something about this submission is already public, so it is
-                # not simply a duplicate: leave the decision to an operator.
-                failures += 1
-                record_registration_failure(
-                    fresh, error, deterministic=True,
-                    count_attempt=not _registration_attempt_counted(record, fresh),
-                )
-                advanced += 1
-        except SubmitterRenderabilityError as error:
-            log_record_failure(
-                record, "renderability check", error,
-                f"renderability check failed for {record['id']}: {error}", file=sys.stderr,
-            )
-            fresh = recovery_state(record["id"])
-            if (
-                fresh is not None
-                and fresh.get("status") == "review-ready"
-                and fresh.get("registration_consent") is True
-                and not fresh.get("registration_pr")
-            ):
-                record_renderability_failure(fresh, error)
-                advanced += 1
-        except Exception as error:
-            failures += 1
-            log_record_failure(
-                record, "registration", error,
-                f"error: registration of {record['id']} failed: {error}", file=sys.stderr,
-            )
-            fresh = recovery_state(record["id"])
-            if (
-                fresh is not None
-                and fresh.get("status") == "review-ready"
-                and fresh.get("registration_consent") is True
-                and not fresh.get("registration_pr")
-            ):
-                record_registration_failure(
-                    fresh,
-                    error,
-                    deterministic=isinstance(error, DeterministicRegistrationError),
-                    count_attempt=not _registration_attempt_counted(record, fresh),
-                )
-                advanced += 1
-        finally:
-            print("::endgroup::", flush=True)
 
     reviews_started = 0
     # Set once the provider says the account has no credit. Every later review
@@ -12122,8 +12325,30 @@ def build_parser() -> argparse.ArgumentParser:
     auto_parser.add_argument(
         "--pass-seconds",
         type=int,
-        default=PASS_BUDGET_SECONDS,
-        help="how long one pass may spend before it stops waiting and leaves the rest",
+        default=None,
+        help="how long one pass may spend before it stops waiting and leaves the rest "
+        f"(default {PASS_BUDGET_SECONDS}s; in the registration lane, how long it keeps "
+        f"starting registrations, default {REGISTRATION_PASS_SECONDS}s)",
+    )
+    auto_parser.add_argument(
+        "--lane",
+        choices=AUTO_LANES,
+        default="all",
+        help="review: everything but registration; registration: only finalize and "
+        "register consented submissions; all: both, one registration per pass",
+    )
+    auto_parser.add_argument(
+        "--credential-seconds",
+        type=int,
+        default=None,
+        help="registration lane: how long the GitHub credential it was given stays valid "
+        f"(default {REGISTRATION_CREDENTIAL_SECONDS}s)",
+    )
+    auto_parser.add_argument(
+        "--only-submission",
+        action="append",
+        default=[],
+        help="registration lane: consider only this submission id (repeatable)",
     )
     auto_parser.add_argument(
         "--self-dispatch",

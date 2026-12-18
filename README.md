@@ -610,6 +610,23 @@ the reviewer credential therefore needs `Actions: read` on `PalomarDatabase`. A
 validation the credential cannot see is never a reason to merge, and the merge
 itself is pinned with `--match-head-commit`.
 
+Registration and review run as separate jobs. `palomar-review auto --lane
+review` reviews, delivers and abandons, and leaves every consented record alone;
+`palomar-review auto --lane registration` (State's `registration.yml`, its own
+concurrency group, one run at a time) only finalizes open database changes and
+registers consented submissions, oldest consent first, one after another. It
+keeps starting registrations for `--pass-seconds` (40 minutes by default), then
+asks for another run if it made progress and left work, up to 24 runs from one
+trigger. Its GitHub App installation token is minted just before the step and
+lives an hour, and `--credential-seconds` (55 minutes by default) says so: no
+registration starts with less than 12 minutes of it left, and the database wait
+and any render rebuild inside a registration stop 2 minutes before it expires.
+Because the two jobs work on disjoint records, every State write stays
+conditional on the blob it read, and the allocation lock is still the only
+authority on identifiers, two jobs writing State at once cannot write the same
+record or allocate the same identifier. The default `--lane all` keeps the old
+single-job behaviour of one registration per pass.
+
 A confidential submission's runs are in the private
 `PalomarRegistry/PalomarConfidentialRuns`, and the reviewer dispatches its
 `render.yml` and downloads its verification and render artifacts with the same
