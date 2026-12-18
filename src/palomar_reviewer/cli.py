@@ -3259,15 +3259,22 @@ def trusted_verification_run(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def mechanical_report(
-    state: dict[str, Any], download_root: Path, *, allow_preserved: bool = False,
+    state: dict[str, Any],
+    download_root: Path,
+    *,
+    allow_preserved: bool = False,
+    require_consent: bool = True,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """The verification run's mechanical report, checked against that run.
 
-    `allow_preserved` is for registration only: when the run's own artifact
-    has expired, the copy the delivered review was made from may be read back
-    from the State review run that made it (`preserved_mechanical_report`).
+    `allow_preserved` is for registration (and for `keep-reports`): when the
+    run's own artifact has expired, the report the delivered review was made
+    from may be read back instead, first from the durable copy whose bytes
+    State recorded at review time (`kept_mechanical_report`), then from the
+    State review run that made the review (`preserved_mechanical_report`).
     The report is then checked against the verification run exactly as a
-    downloaded one is.
+    downloaded one is. `require_consent=False` lets `keep-reports` recover a
+    review's report before the submitter has consented to it.
     """
     submission_id = state["id"]
     if state.get("registry_correction"):
@@ -3287,7 +3294,11 @@ def mechanical_report(
         except MechanicalReportExpired as expired:
             if not allow_preserved or confidential_mode.is_confidential(state):
                 raise
-            report_path = preserved_mechanical_report(state, expired, download_root)
+            report_path = kept_mechanical_report(
+                state, download_root, require_consent=require_consent
+            ) or preserved_mechanical_report(
+                state, expired, download_root, require_consent=require_consent
+            )
     try:
         report = load_json(report_path)
     except (OSError, json.JSONDecodeError) as error:
@@ -3347,8 +3358,74 @@ def _packet_text(directory: Path, name: str) -> str | None:
     return path.read_text(encoding="utf-8").strip()
 
 
+# The State field that names, by the digest of its bytes, the mechanical report
+# a delivered review was made from. The reviewer records it when it delivers the
+# review (or `keep-reports` records it later), in the same trusted State job
+# that keeps the durable copy under that digest.
+REPORT_BYTES_FIELD = "mechanical_report_bytes_sha256"
+# A review packet expires 90 days after the review run that made it, and the
+# verification run is older than the review, so after this long neither copy is
+# left for `keep-reports` to read.
+KEEP_REPORTS_HORIZON_SECONDS = 91 * 24 * 60 * 60
+
+
+def _consented_review_digest(state: dict[str, Any], *, require_consent: bool) -> str | None:
+    """The delivered review's digest, if a report may be recovered for it."""
+    digest = state.get("review_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    if require_consent and state.get("registration_consent_review_sha256") != digest:
+        return None
+    return digest
+
+
+def kept_mechanical_report(
+    state: dict[str, Any], download_root: Path, *, require_consent: bool = True
+) -> Path | None:
+    """The durable copy of the report a delivered review was made from, or None.
+
+    The State review job that delivered the review stored the report's bytes
+    in the private bucket under their digest, and recorded that digest in the
+    record beside `review_sha256`. A copy is accepted only if its bytes hash
+    to the digest in the record, and only for the review the submitter
+    consented to. The bucket is not trusted: anything less returns None, and
+    the caller falls back to the review packet.
+    """
+    submission_id = state["id"]
+    digest = state.get(REPORT_BYTES_FIELD)
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or _consented_review_digest(state, require_consent=require_consent) is None
+    ):
+        return None
+    try:
+        bucket = confidential_bucket()
+        if download_root.exists():
+            shutil.rmtree(download_root)
+        download_root.mkdir(parents=True)
+        kept = download_root / "mechanical-report.json"
+        if not bucket.kept_report(digest, kept):
+            print(f"::warning::{submission_id}: no durable copy of its verification report matches "
+                  "the digest State recorded", file=sys.stderr)
+            return None
+    except ReviewerError as error:
+        print(f"::warning::{submission_id}: the durable copy of its verification report could "
+              f"not be read: {error}", file=sys.stderr)
+        return None
+    print(
+        f"{submission_id}: the verification report has expired; using the durable copy "
+        f"whose bytes match the digest State recorded at review time ({digest})"
+    )
+    return kept
+
+
 def preserved_mechanical_report(
-    state: dict[str, Any], expired: MechanicalReportExpired, download_root: Path
+    state: dict[str, Any],
+    expired: MechanicalReportExpired,
+    download_root: Path,
+    *,
+    require_consent: bool = True,
 ) -> Path:
     """The report a delivered review was made from, kept by the run that made it.
 
@@ -3366,14 +3443,9 @@ def preserved_mechanical_report(
     while the review run's artifact still exists.
     """
     submission_id = state["id"]
-    review_digest = state.get("review_sha256")
+    review_digest = _consented_review_digest(state, require_consent=require_consent)
     started_at = state.get("review_started_at")
-    if (
-        not isinstance(review_digest, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", review_digest)
-        or state.get("registration_consent_review_sha256") != review_digest
-        or not isinstance(started_at, str)
-    ):
+    if review_digest is None or not isinstance(started_at, str):
         raise expired
     for review_run in _state_review_runs(started_at):
         run_id = review_run["id"]
@@ -3414,6 +3486,121 @@ def preserved_mechanical_report(
         )
         return kept
     raise expired
+
+
+KEEP_REPORT_STATUSES = frozenset({"review-ready", "registration-paused"})
+
+
+def _keeps_report(record: Any) -> bool:
+    """Whether a record has a delivered review whose report has no durable copy yet."""
+    return (
+        isinstance(record, dict)
+        and record.get("status") in KEEP_REPORT_STATUSES
+        and not confidential_mode.is_confidential(record)
+        and not record.get("registry_correction")
+        and not record.get(REPORT_BYTES_FIELD)
+        and _consented_review_digest(record, require_consent=False) is not None
+    )
+
+
+def _report_recoverable(record: dict[str, Any], now: dt.datetime) -> bool:
+    """Whether the review packet, the last copy to expire, can still exist."""
+    try:
+        started = dt.datetime.strptime(
+            str(record.get("review_started_at")), "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=dt.UTC)
+    except ValueError:
+        return False
+    return (now - started).total_seconds() < KEEP_REPORTS_HORIZON_SECONDS
+
+
+def keep_reports(args: argparse.Namespace) -> int:
+    """Keep durable copies of reports reviewed before review time kept them.
+
+    Reviews now store the copy and record its digest when they are delivered
+    (`keep_mechanical_report_copy`). This catches up the reviews delivered
+    before that: for each review-ready public record without the digest, it
+    reads the report exactly as registration would (the verification run's
+    artifact, or the review run's packet once that has expired), stores its
+    bytes under their digest, and only then records the digest in State. The
+    oldest verification goes first, being the nearest to expiry. A record
+    whose review packet is past its 90 days is skipped without a request.
+
+    Named `--submission`s may also be `registration-paused`, which the open
+    index does not list.
+    """
+    now = dt.datetime.now(dt.UTC)
+    if args.submission:
+        states = submission_states(list(dict.fromkeys(args.submission)))
+    else:
+        states = submission_states(open_index()["open"])
+    candidates = [record for record in states.values() if _keeps_report(record)]
+    if not args.submission:
+        candidates = [record for record in candidates if record.get("status") == "review-ready"]
+    recoverable = [record for record in candidates if _report_recoverable(record, now)]
+    lost = len(candidates) - len(recoverable)
+    recoverable.sort(key=lambda record: ((record.get("run") or {}).get("id") or 0, record["id"]))
+    print(
+        f"{len(recoverable)} delivered review(s) have no durable report copy yet; "
+        f"{lost} more are past the review packet's 90 days"
+    )
+    if not args.apply:
+        for record in recoverable[:args.limit]:
+            print(f"Would keep the verification report of {record['id']}")
+        return 0
+    bucket = confidential_bucket()
+    deadline = time.monotonic() + args.seconds
+    kept = expired = failed = 0
+    for record in recoverable:
+        if kept + expired + failed >= args.limit or time.monotonic() >= deadline:
+            break
+        submission_id = record["id"]
+        try:
+            with tempfile.TemporaryDirectory(prefix="palomar-keep-report-") as directory:
+                download_root = Path(directory) / submission_id / "mechanical-download"
+                try:
+                    mechanical_report(
+                        record, download_root, allow_preserved=True, require_consent=False
+                    )
+                except MechanicalReportExpired:
+                    expired += 1
+                    print(f"{submission_id}: both the verification artifact and the review "
+                          "packet have expired; nothing is left to keep")
+                    continue
+                report = download_root / "mechanical-report.json"
+                if report.is_symlink() or not report.is_file():
+                    raise ReviewerError("the checked mechanical report is missing")
+                digest = bucket.keep_report(report.read_bytes())
+            fresh = submission_state(submission_id)
+            if (
+                fresh is None
+                or fresh.get("status") not in KEEP_REPORT_STATUSES
+                or fresh.get("review_sha256") != record.get("review_sha256")
+                or fresh.get(REPORT_BYTES_FIELD) not in (None, digest)
+            ):
+                raise ReviewerError("the record changed while its report was being kept")
+            if fresh.get(REPORT_BYTES_FIELD) != digest:
+                put_state(
+                    f"submissions/{submission_id}/state.json",
+                    {**fresh, REPORT_BYTES_FIELD: digest},
+                    f"Record the kept verification report of {submission_id}",
+                    blob_sha=fresh.get("_blob_sha"),
+                )
+            kept += 1
+            print(f"{submission_id}: kept its verification report ({digest})")
+        except Exception as error:  # noqa: BLE001 - one record must not stop the rest
+            failed += 1
+            log_record_failure(
+                record, "keeping the verification report", error,
+                f"::warning::{submission_id}: could not keep its verification report: {error}",
+                file=sys.stderr,
+            )
+    left = len(recoverable) - kept - expired - failed
+    print(f"kept {kept}, expired {expired}, failed {failed}, left for a later run {left}")
+    # A record that fails here fails the same way at registration, which is
+    # where it pauses and is seen. Failing the step too would turn every run
+    # of the registration job red for as long as one old record stays broken.
+    return 0
 
 
 DIAGNOSTICS_SCHEMA_VERSION = 1
@@ -5084,6 +5271,38 @@ def record_review_duration(seconds: float) -> None:
     )
 
 
+def keep_mechanical_report_copy(state: dict[str, Any], work: Path) -> str | None:
+    """Store a durable copy of the report a review is about to be delivered from.
+
+    GitHub deletes the verification run's artifact after 90 days, and public
+    repositories cannot keep it longer, but a submitter may consent later than
+    that. The copy goes to the private bucket under the digest of its bytes,
+    and the caller records that digest in State with the review, so
+    registration can trust the copy through State alone. It is written before
+    the review is delivered: a delivered review whose copy failed would be
+    left without one, so a failure here fails the delivery, which the next
+    pass retries from the saved checkpoint.
+
+    Public submissions only, and not registry corrections: a confidential
+    report stays out of this shared prefix (and confidential registration does
+    not exist yet), and a correction registers from its own correction run.
+    Returns the digest to record, or None when nothing is kept.
+    """
+    if confidential_mode.is_confidential(state) or state.get("registry_correction"):
+        return None
+    report = work / "mechanical-report.json"
+    recorded = work / "mechanical-report-bytes-sha256"
+    if report.is_symlink() or not report.is_file() or recorded.is_symlink() or not recorded.is_file():
+        raise ReviewerError("the reviewed mechanical report is missing from the workspace")
+    data = report.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if recorded.read_text().strip() != digest:
+        raise ReviewerError("mechanical report bytes no longer match the downloaded artifact")
+    if confidential_bucket().keep_report(data) != digest:
+        raise AssertionError("the kept report's key is not the digest of its bytes")
+    return digest
+
+
 def deliver_review(
     state: dict[str, Any],
     review: dict[str, Any],
@@ -5091,6 +5310,7 @@ def deliver_review(
     *,
     mechanical: dict[str, Any] | None = None,
     renderability: dict[str, Any] | None = None,
+    mechanical_report_bytes_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Hand the review to the submitter privately, and to nobody else.
 
@@ -5098,7 +5318,15 @@ def deliver_review(
     particular review, not to the idea of registering: without this, a later
     review of the same submission could be registered under consent given to an
     earlier one.
+
+    So is the digest of the mechanical report's bytes the review was made from,
+    whose durable copy `keep_mechanical_report_copy` has just stored: it is
+    what lets registration trust that copy once GitHub has deleted the run's.
     """
+    if mechanical_report_bytes_sha256 is not None and not re.fullmatch(
+        r"[0-9a-f]{64}", str(mechanical_report_bytes_sha256)
+    ):
+        raise ReviewerError("mechanical report bytes digest is malformed")
     refuse_engine_credential(review, context="the review being delivered")
     validated_renderability = None
     if renderability is not None:
@@ -5146,6 +5374,7 @@ def deliver_review(
         "registration_consent": False,
         "registration_consent_review_sha256": None,
         "registration_attempt": None,
+        REPORT_BYTES_FIELD: mechanical_report_bytes_sha256,
         "mathlib_cache_available": cache_available,
         "spend": [*previous, spend] if spend else previous,
     }
@@ -7131,12 +7360,14 @@ def run_review(args: argparse.Namespace) -> int:
         # public unless they choose to register it.
         spend_path = submission_workspace(root, args.submission) / "spend.json"
         spend = load_json(spend_path) if spend_path.is_file() else None
+        report_bytes_digest = keep_mechanical_report_copy(state, work)
         state = deliver_review(
             state,
             stored,
             spend,
             mechanical=mechanical,
             renderability=receipt,
+            mechanical_report_bytes_sha256=report_bytes_digest,
         )
         write_json(work / "state.json", state)
         (work / "review-sha256").write_text(
@@ -12452,6 +12683,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     star_parser.add_argument("--dry-run", action="store_true")
     star_parser.set_defaults(func=star_registered_sources)
+    keep_parser = commands.add_parser(
+        "keep-reports",
+        help="keep durable copies of the verification reports of delivered reviews",
+    )
+    keep_parser.add_argument(
+        "--submission", action="append", default=[],
+        help="consider only this submission (repeatable); may be registration-paused",
+    )
+    keep_parser.add_argument("--limit", type=int, default=50, help="most records to try")
+    keep_parser.add_argument("--seconds", type=int, default=600, help="stop starting records after this")
+    keep_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="store copies and record digests (needs PALOMAR_ALLOW_STATE_WRITES=1); otherwise list",
+    )
+    keep_parser.set_defaults(func=keep_reports)
     rebuild_parser = commands.add_parser(
         "rebuild-queue",
         help="derive the open-submission index from every record and record it",

@@ -7,6 +7,12 @@ content-bearing text that must not be committed to State (failure prose and
 error strings) under ``conf/<id>/text/<sha256>.json``, which withdrawal deletes
 with the rest of ``conf/<id>/``.
 
+It also keeps a durable copy of each public submission's mechanical report,
+under ``verification-reports/<sha256>.json`` keyed by the digest of its bytes.
+GitHub deletes a public run's artifacts after 90 days, and registration can
+come later than that. A copy is trusted only through the digest the State
+review job recorded beside the review, never through its key or this bucket.
+
 Access is one R2 API token for that bucket, given to the State workflow as four
 secrets, through the runner's ``aws`` CLI. Nothing here writes the Server's
 lifecycle record or certificates; an R2 token cannot be limited by prefix, so
@@ -49,6 +55,13 @@ def text_key(submission_id: str, sha256: str) -> str:
     if not SHA256_RE.fullmatch(sha256):
         raise ReviewerError("confidential text digest is malformed")
     return f"conf/{_id(submission_id)}/text/{sha256}.json"
+
+
+def report_key(sha256: str) -> str:
+    """Where the durable copy of a public mechanical report with these bytes lives."""
+    if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
+        raise ReviewerError("mechanical report digest is malformed")
+    return f"verification-reports/{sha256}.json"
 
 
 def tombstone_key(submission_id: str) -> str:
@@ -153,6 +166,29 @@ class Bucket:
         if not url.startswith("https://") or any(character.isspace() for character in url):
             raise ReviewerError("private bucket returned no usable presigned URL")
         return url
+
+    def keep_report(self, data: bytes) -> str:
+        """Store a public mechanical report under the digest of its bytes."""
+        digest = hashlib.sha256(data).hexdigest()
+        self.put(report_key(digest), data)
+        return digest
+
+    def kept_report(self, sha256: str, destination: Path) -> bool:
+        """Download the kept report with these bytes, or say there is none.
+
+        False when the copy is missing or its bytes do not hash to `sha256`;
+        a request that fails for another reason raises.
+        """
+        key = report_key(sha256)
+        if not self.exists(key):
+            return False
+        self.download(key, destination)
+        if destination.is_symlink() or not destination.is_file():
+            return False
+        if hashlib.sha256(destination.read_bytes()).hexdigest() != sha256:
+            destination.unlink()
+            return False
+        return True
 
     def withdrawn(self, submission_id: str) -> bool:
         """Whether the author has withdrawn: any tombstone, pending or done."""
