@@ -8211,6 +8211,195 @@ class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
             cli.auto(self.opts())
         self.assertEqual(registered.call_count, 1)
 
+    def test_the_review_lane_leaves_every_consented_record_to_the_registration_job(self):
+        """Two jobs writing the same record could deliver over a registration
+        or register mid-decision, so the sets are split in code."""
+        rows = [
+            self.row("aaaaaaaaaaaa", status="review-ready", registration_consent=True),
+            self.row("bbbbbbbbbbbb", status="review-ready", registration_consent=True,
+                     registration_pr=7),
+            self.row("cccccccccccc", status="awaiting-review"),
+        ]
+        listing, state = self.records(*rows)
+        with (
+            listing, state,
+            mock.patch.object(cli, "register") as registered,
+            mock.patch.object(cli, "advance_registration") as advanced,
+            mock.patch.object(cli, "_registration_owns_lock") as owns,
+            mock.patch.object(cli, "begin_renderability_check", side_effect=lambda row: row),
+            mock.patch.object(cli, "ensure_review_renderable"),
+            mock.patch.object(cli, "begin_review", side_effect=lambda row: row) as began,
+            mock.patch.object(cli, "run_review"),
+            mock.patch.object(cli, "record_review_duration"),
+            mock.patch.object(cli, "request_another_pass") as again,
+        ):
+            self.assertEqual(cli.auto(self.opts(lane="review", self_dispatch=True)), 0)
+        registered.assert_not_called()
+        advanced.assert_not_called()
+        owns.assert_not_called()
+        self.assertEqual([call.args[0]["id"] for call in began.call_args_list], ["cccccccccccc"])
+        again.assert_not_called()
+
+    def lane_opts(self, **overrides):
+        return self.opts(**{"lane": "registration", "pass_seconds": None,
+                            "credential_seconds": None, "only_submission": [], **overrides})
+
+    def test_the_registration_lane_registers_in_a_loop_and_never_reviews(self):
+        rows = [self.row(f"{letter * 12}", status="review-ready", registration_consent=True)
+                for letter in "abcd"]
+        rows.append(self.row("eeeeeeeeeeee", status="awaiting-review"))
+        listing, state = self.records(*rows)
+        with (
+            listing, state,
+            mock.patch.object(cli, "register", return_value=0) as registered,
+            mock.patch.object(cli, "begin_review") as began,
+            mock.patch.object(cli, "abandon_review") as abandoned,
+        ):
+            self.assertEqual(cli.auto(self.lane_opts()), 0)
+        self.assertEqual(
+            [call.args[0].submission for call in registered.call_args_list],
+            [row["id"] for row in rows[:4]],
+        )
+        began.assert_not_called()
+        abandoned.assert_not_called()
+
+    def test_the_registration_lane_stops_starting_work_when_its_budget_is_spent(self):
+        rows = [self.row(f"{letter * 12}", status="review-ready", registration_consent=True)
+                for letter in "abcd"]
+        listing, state = self.records(*rows)
+        clock = [0.0]
+
+        def register(_args):
+            clock[0] += 600.0
+
+        with (
+            listing, state,
+            mock.patch.object(cli.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(cli, "register", side_effect=register) as registered,
+            mock.patch.object(cli, "request_another_pass") as again,
+        ):
+            cli.auto(self.lane_opts(pass_seconds=1000, self_dispatch=True))
+        self.assertEqual(registered.call_count, 2)
+        again.assert_called_once_with(
+            0, None, workflow=cli.REGISTRATION_WORKFLOW, limit=cli.MAX_REGISTRATION_PASSES
+        )
+
+    def test_the_registration_lane_keeps_every_wait_inside_its_credential(self):
+        """The App token lives an hour. A registration is not started without
+        the reserve, and its waits end before the token does."""
+        rows = [self.row(f"{letter * 12}", status="review-ready", registration_consent=True)
+                for letter in "abc"]
+        by_id = {row["id"]: row for row in rows}
+        clock = [0.0]
+        waits = []
+        renders = []
+
+        def register(args):
+            renders.append(args.render_wait_seconds)
+            clock[0] += 1200.0
+            by_id[args.submission] = {**by_id[args.submission], "registration_pr": 9}
+
+        with (
+            mock.patch.object(cli, "open_index", return_value={"open": list(by_id)}),
+            mock.patch.object(cli, "submission_state", side_effect=lambda ident: by_id.get(ident)),
+            mock.patch.object(cli.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(cli, "register", side_effect=register) as registered,
+            mock.patch.object(cli, "advance_registration",
+                              side_effect=lambda _row, wait: waits.append(wait)),
+        ):
+            cli.auto(self.lane_opts(pass_seconds=10_000, credential_seconds=3300))
+        usable = 3300 - cli.REGISTRATION_CREDENTIAL_MARGIN_SECONDS
+        # Starts at 0s, 1200s and 2400s; the last has 780s of credential left,
+        # just over the 720s reserve. Each wait is read after its registration
+        # returns, so none outlives the credential.
+        self.assertEqual(registered.call_count, 3)
+        self.assertEqual(renders, [usable, usable - 1200, usable - 2400])
+        self.assertEqual(waits, [min(cli.REGISTRATION_WAIT_SECONDS, usable - 1200),
+                                 usable - 2400, 0])
+
+    def test_no_registration_starts_without_the_credential_reserve(self):
+        rows = [self.row("aaaaaaaaaaaa", status="review-ready", registration_consent=True)]
+        listing, state = self.records(*rows)
+        reserve = cli.REGISTRATION_START_RESERVE_SECONDS + cli.REGISTRATION_CREDENTIAL_MARGIN_SECONDS
+        for credential, expected in ((reserve - 1, 0), (reserve, 1)):
+            with (
+                self.subTest(credential=credential),
+                listing, state,
+                mock.patch.object(cli.time, "monotonic", return_value=0.0),
+                mock.patch.object(cli, "register", return_value=0) as registered,
+            ):
+                cli.auto(self.lane_opts(credential_seconds=credential))
+            self.assertEqual(registered.call_count, expected)
+
+    def test_the_registration_lane_finalizes_open_changes_first(self):
+        rows = [
+            self.row("aaaaaaaaaaaa", status="review-ready", registration_consent=True),
+            self.row("bbbbbbbbbbbb", status="review-ready", registration_consent=True,
+                     registration_pr=7),
+        ]
+        listing, state = self.records(*rows)
+        calls = []
+        with (
+            listing, state,
+            mock.patch.object(cli, "advance_registration",
+                              side_effect=lambda row, wait: calls.append(("finalize", row["id"], wait))),
+            mock.patch.object(cli, "register",
+                              side_effect=lambda args: calls.append(("register", args.submission))),
+        ):
+            cli.auto(self.lane_opts())
+        self.assertEqual(calls, [("finalize", "bbbbbbbbbbbb", 0), ("register", "aaaaaaaaaaaa")])
+
+    def test_the_registration_lane_can_be_held_to_named_submissions(self):
+        rows = [self.row(f"{letter * 12}", status="review-ready", registration_consent=True)
+                for letter in "abc"]
+        listing, state = self.records(*rows)
+        with listing, state, mock.patch.object(cli, "register", return_value=0) as registered:
+            cli.auto(self.lane_opts(only_submission=["cccccccccccc"]))
+        self.assertEqual([call.args[0].submission for call in registered.call_args_list],
+                         ["cccccccccccc"])
+        with self.assertRaises(ReviewerError):
+            cli.auto(self.lane_opts(only_submission=["../etc"]))
+
+    def test_a_held_lock_defers_without_asking_for_a_run_that_would_only_defer_again(self):
+        rows = [self.row(f"{letter * 12}", status="review-ready", registration_consent=True)
+                for letter in "ab"]
+        listing, state = self.records(*rows)
+        with (
+            listing, state,
+            mock.patch.object(cli, "register", side_effect=cli.RegistrationDeferred("day held")),
+            mock.patch.object(cli, "request_another_pass") as again,
+        ):
+            self.assertEqual(cli.auto(self.lane_opts(self_dispatch=True)), 0)
+        again.assert_not_called()
+
+    def test_a_record_that_changed_since_the_scan_is_not_registered(self):
+        row = self.row("aaaaaaaaaaaa", status="review-ready", registration_consent=True)
+        withdrawn = {**row, "status": "withdrawn"}
+        with (
+            mock.patch.object(cli, "open_index", return_value={"open": [row["id"]]}),
+            mock.patch.object(cli, "submission_state", side_effect=[row, withdrawn, withdrawn]),
+            mock.patch.object(cli, "register") as registered,
+        ):
+            cli.auto(self.lane_opts())
+        registered.assert_not_called()
+
+    def test_another_registration_run_is_asked_for_without_review_inputs(self):
+        with (
+            mock.patch.dict(os.environ, {"PALOMAR_SELF_DISPATCH_TOKEN": "t"}),
+            mock.patch.object(cli, "run", return_value=SimpleNamespace(returncode=0)) as ran,
+        ):
+            self.assertTrue(cli.request_another_pass(
+                3, None, workflow=cli.REGISTRATION_WORKFLOW, limit=cli.MAX_REGISTRATION_PASSES,
+            ))
+            self.assertFalse(cli.request_another_pass(
+                cli.MAX_REGISTRATION_PASSES - 1, None, workflow=cli.REGISTRATION_WORKFLOW,
+                limit=cli.MAX_REGISTRATION_PASSES,
+            ))
+        command = ran.call_args.args[0]
+        self.assertIn("registration.yml", command)
+        self.assertIn("depth=4", command)
+        self.assertFalse(any(str(part).startswith("max_reviews") for part in command))
+
     def test_lock_contention_defers_without_counting_or_recording_a_failure(self):
         row = self.row(
             "aaaaaaaaaaaa", status="review-ready", registration_consent=True,
@@ -10165,8 +10354,10 @@ class StateWriteGuardTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ReviewerError, "HTTP 409"):
                 cli.put_state("locks/day.json", {}, "lock", blob_sha="original")
-        self.assertEqual(api.call_count, 4)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.25, 0.5, 1.0])
+        self.assertEqual(api.call_count, 6)
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list], [0.25, 0.5, 1.0, 2.0, 4.0]
+        )
 
     def test_other_failures_and_a_concurrent_file_change_are_not_retried(self):
         for detail in (
