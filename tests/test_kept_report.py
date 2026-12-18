@@ -297,7 +297,8 @@ class HorizonTests(unittest.TestCase):
         now = dt.datetime(2026, 12, 18, tzinfo=dt.UTC)
         self.assertTrue(cli._report_recoverable({"review_started_at": "2026-09-21T02:11:40Z"}, now))
         self.assertFalse(cli._report_recoverable({"review_started_at": "2026-09-01T00:00:00Z"}, now))
-        self.assertFalse(cli._report_recoverable({}, now))
+        # Without a review start, the run artifact may still be alive.
+        self.assertTrue(cli._report_recoverable({}, now))
 
 
 if __name__ == "__main__":
