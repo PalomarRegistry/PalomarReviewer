@@ -6878,6 +6878,142 @@ def submission_id(number):
     return f"{number:012d}"
 
 
+class PreservedMechanicalReportTests(unittest.TestCase):
+    """An expired verification artifact can be replaced only by the exact copy
+    the State review run that made the consented review kept beside it."""
+
+    RUN_URL = "https://github.com/PalomarRegistry/PalomarSubmission/actions/runs/101"
+    REPORT = b'{"schema_version": 3}\n'
+
+    def state(self, **overrides):
+        return {
+            "id": "a1b2c3d4e5f6",
+            "review_sha256": "c" * 64,
+            "registration_consent_review_sha256": "c" * 64,
+            "review_started_at": "2026-09-21T02:11:40Z",
+            **overrides,
+        }
+
+    def expired(self):
+        return cli.MechanicalReportExpired(
+            f"Needs re-verification ({self.RUN_URL})", run_id=101, run_url=self.RUN_URL,
+        )
+
+    def review_run(self, **overrides):
+        return {
+            "id": 555, "path": ".github/workflows/reviewer.yml", "head_branch": "main",
+            "event": "workflow_dispatch",
+            "repository": {"full_name": cli.STATE_REPO},
+            "head_repository": {"full_name": cli.STATE_REPO},
+            "run_started_at": "2026-09-21T01:50:00Z", "updated_at": "2026-09-21T02:30:00Z",
+            **overrides,
+        }
+
+    def packet(self, **files):
+        contents = {
+            "review-sha256": "c" * 64 + "\n",
+            "mechanical-report-url": self.RUN_URL + "\n",
+            "mechanical-report-bytes-sha256": hashlib.sha256(self.REPORT).hexdigest() + "\n",
+            **files,
+        }
+
+        def download(args, **_kwargs):
+            packet = Path(args[args.index("--dir") + 1]) / "a1b2c3d4e5f6"
+            packet.mkdir(parents=True)
+            (packet / "mechanical-report.json").write_bytes(self.REPORT)
+            for name, text in contents.items():
+                if text is not None:
+                    (packet / name).write_text(text)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        return download
+
+    def recover(self, state, runs, download):
+        calls = []
+
+        def listing(args):
+            calls.append(args)
+            return json.dumps({"workflow_runs": runs})
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            cli, "gh", side_effect=listing
+        ), mock.patch.object(cli, "run", side_effect=download):
+            root = Path(directory) / "work" / "mechanical-download"
+            try:
+                kept = cli.preserved_mechanical_report(state, self.expired(), root)
+                return kept.read_bytes(), calls
+            except cli.MechanicalReportExpired:
+                return None, calls
+
+    def test_the_copy_the_review_run_kept_is_used_when_everything_matches(self):
+        recovered, calls = self.recover(self.state(), [self.review_run()], self.packet())
+        self.assertEqual(recovered, self.REPORT)
+        self.assertIn("branch=main", calls[0][1])
+        self.assertIn("created=2026-09-20T02:11:40Z..2026-09-21T02:11:40Z", calls[0][1])
+
+    def test_a_copy_whose_bytes_do_not_match_the_recorded_digest_is_refused(self):
+        recovered, _ = self.recover(
+            self.state(), [self.review_run()],
+            self.packet(**{"mechanical-report-bytes-sha256": "0" * 64}),
+        )
+        self.assertIsNone(recovered)
+
+    def test_a_copy_from_another_review_or_run_is_refused(self):
+        for files in (
+            {"review-sha256": "d" * 64},
+            {"mechanical-report-url": self.RUN_URL.replace("101", "102")},
+            {"review-sha256": None},
+        ):
+            with self.subTest(files=files):
+                recovered, _ = self.recover(self.state(), [self.review_run()], self.packet(**files))
+                self.assertIsNone(recovered)
+
+    def test_only_a_reviewer_run_on_main_that_was_running_is_trusted(self):
+        for overrides in (
+            {"path": ".github/workflows/reviewer-canary.yml"},
+            {"head_branch": "attacker"},
+            {"event": "pull_request"},
+            {"head_repository": {"full_name": "someone/fork"}},
+            {"run_started_at": "2026-09-21T02:20:00Z"},
+            {"updated_at": "2026-09-21T02:00:00Z"},
+        ):
+            with self.subTest(overrides=overrides):
+                downloads = []
+
+                def download(args, seen=downloads, **kwargs):
+                    seen.append(args)
+                    return self.packet()(args, **kwargs)
+
+                recovered, _ = self.recover(
+                    self.state(), [self.review_run(**overrides)], download
+                )
+                self.assertIsNone(recovered)
+                self.assertEqual(downloads, [])
+
+    def test_a_review_the_submitter_did_not_consent_to_is_not_recovered(self):
+        recovered, calls = self.recover(
+            self.state(registration_consent_review_sha256="e" * 64),
+            [self.review_run()], self.packet(),
+        )
+        self.assertIsNone(recovered)
+        self.assertEqual(calls, [])
+
+    def test_the_fallback_is_only_for_registration(self):
+        state = {"id": "a1b2c3d4e5f6"}
+        with (
+            mock.patch.object(cli, "trusted_verification_run", return_value={"databaseId": 101}),
+            mock.patch.object(cli, "download_mechanical_artifact", side_effect=self.expired()),
+            mock.patch.object(cli, "preserved_mechanical_report") as preserved,
+        ):
+            with self.assertRaises(cli.MechanicalReportExpired):
+                cli.mechanical_report(state, Path("/nonexistent"))
+            preserved.assert_not_called()
+            preserved.side_effect = self.expired()
+            with self.assertRaises(cli.MechanicalReportExpired):
+                cli.mechanical_report(state, Path("/nonexistent"), allow_preserved=True)
+            preserved.assert_called_once()
+
+
 class SubmissionListingTests(ScansThroughSubmissionState, unittest.TestCase):
     """An unreadable queue is not an empty queue.
 
