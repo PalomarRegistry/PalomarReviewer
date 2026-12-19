@@ -110,6 +110,8 @@ REGISTRATION_CREDENTIAL_MARGIN_SECONDS = 2 * 60
 AUTO_LANES = ("all", "review", "registration")
 REGISTRATION_ATTEMPT_LIMIT = 3
 REGISTRATION_RETRY_BACKOFF_SECONDS = 1800
+REGISTRATION_HOLDER_RETRY_SECONDS = 5 * 60
+REGISTRATION_IDLE_POLL_SECONDS = 60
 REGISTRATION_WAIT_SECONDS = 1800
 REGISTRATION_STALE_SECONDS = 6 * 3600
 # A trusted render runs in its own GitHub-hosted job whose workflow permits the
@@ -5170,8 +5172,13 @@ def _reclaim_inactive_registration_lock(path: str, lock: dict[str, Any]) -> dict
         # release that failed after that record was written.
         _release_registration_lock(state, identity)
         print(f"released registration allocation {label} left by registered {submission_id}")
-    elif status in FINISHED_STATUSES:
+    elif status in FINISHED_STATUSES or _between_registration_attempts(state):
+        retrying = status not in FINISHED_STATUSES
         if public_use is not None:
+            if retrying:
+                print(f"registration allocation {label} stays with {submission_id}, whose "
+                      f"identity {identity.get('id')} is already public, until it retries")
+                return lock
             print(f"::error::registration allocation {label} is held by {status} "
                   f"{submission_id}, whose identity {identity.get('id')} is already public; "
                   "it needs operator reconciliation before the allocation can be reused")
@@ -5183,6 +5190,10 @@ def _reclaim_inactive_registration_lock(path: str, lock: dict[str, Any]) -> dict
             saved = None
         if saved == identity:
             if attempt.get("schema_version") != 3:
+                if retrying:
+                    print(f"registration allocation {label} stays with {submission_id}, "
+                          "whose attempt is a legacy one, until it retries")
+                    return lock
                 print(f"::error::registration allocation {label} is held by {status} "
                       f"{submission_id} with a legacy attempt; it needs a person")
                 return lock
@@ -5203,7 +5214,11 @@ def _reclaim_inactive_registration_lock(path: str, lock: dict[str, Any]) -> dict
                 saved = _attempt_identity(attempt) if isinstance(attempt, dict) else None
             except ReviewerError:
                 saved = None
-            if again is None or (saved is not None and saved != identity):
+            if (
+                again is None
+                or (saved is not None and saved != identity)
+                or (retrying and not _between_registration_attempts(again))
+            ):
                 print(f"::error::registration allocation {label} was fenced from {submission_id}, "
                       "whose record then changed; it needs a person")
                 return fenced
@@ -5230,6 +5245,27 @@ def _reclaim_inactive_registration_lock(path: str, lock: dict[str, Any]) -> dict
         return _empty_lock(scope)
     registration_checkpoint.validate_lock(current, path=path)
     return current
+
+
+def _between_registration_attempts(state: dict[str, Any]) -> bool:
+    return bool(
+        state.get("status") == "review-ready"
+        and state.get("registration_retry_after")
+        and not state.get("registration_pr")
+        and not state.get("registered_entry")
+    )
+
+
+def _keeps_allocation_in_backoff(state: dict[str, Any]) -> bool:
+    attempt = state.get("registration_attempt")
+    if not isinstance(attempt, dict):
+        return False
+    try:
+        identity = _attempt_identity(attempt)
+        public = registration_checkpoint.matching_public_use(state, identity) is not None
+        return (attempt.get("schema_version") != 3 or public) and _registration_owns_lock(state)
+    except ReviewerError:
+        return False
 
 
 def _registration_lock_scope(state: dict[str, Any]) -> dict[str, str]:
@@ -5263,7 +5299,11 @@ def defer_if_registration_lock_held(state: dict[str, Any]) -> None:
         return
     registration_checkpoint.validate_lock(lock, path=path)
     holder = lock.get("holder")
-    if not isinstance(holder, dict) or holder.get("submission_id") == state.get("id"):
+    if not isinstance(holder, dict):
+        return
+    if holder.get("submission_id") == state.get("id"):
+        if _between_registration_attempts(state):
+            _reclaim_inactive_registration_lock(path, lock)
         return
     lock = _reclaim_inactive_registration_lock(path, lock)
     holder = lock.get("holder")
@@ -5274,12 +5314,13 @@ def defer_if_registration_lock_held(state: dict[str, Any]) -> None:
         )
 
 
-def _release_paused_allocation(state: dict[str, Any]) -> dict[str, Any]:
-    """Give back an unpublished allocation when registration stops for a person.
+def _release_unused_allocation(state: dict[str, Any]) -> dict[str, Any]:
+    """Give back an unpublished allocation when registration pauses or backs off.
 
     Paused work leaves the queue, so a lock it kept would be released by
-    nothing. Only a schema-3 reservation with no public use is released, which
-    is the same rule `retry-registration` applies; a retry allocates afresh.
+    nothing, and work in backoff would stall every peer of its allocation.
+    Only a schema-3 reservation with no public use is released, which is the
+    same rule `retry-registration` applies; a retry allocates afresh.
     """
     attempt = state.get("registration_attempt")
     if not isinstance(attempt, dict) or attempt.get("schema_version") != 3:
@@ -5301,10 +5342,10 @@ def _release_paused_allocation(state: dict[str, Any]) -> dict[str, Any]:
     except ReviewerError as error:
         # Not fatal: the next registration that needs this allocation reclaims
         # it from the paused holder.
-        print(f"::warning::could not release the allocation held by paused "
-              f"{state.get('id')}: {error}")
+        print(f"::warning::could not release the allocation held by "
+              f"{state.get('status')} {state.get('id')}: {error}")
         return state
-    print(f"released the unpublished allocation held by paused {state.get('id')}")
+    print(f"released the unpublished allocation held by {state.get('status')} {state.get('id')}")
     return released
 
 
@@ -5466,7 +5507,7 @@ def record_already_registered(
         registration_consent=False,
         registration_consent_review_sha256=None,
     )
-    return _release_paused_allocation(settled)
+    return _release_unused_allocation(settled)
 
 
 def record_source_unavailable(
@@ -5604,16 +5645,22 @@ def record_registration_failure(
             registration_retry_after=None,
             **counted,
         )
-        return _release_paused_allocation(paused)
-    return advance_state(
+        return _release_unused_allocation(paused)
+    keeps = _keeps_allocation_in_backoff(state)
+    backed_off = advance_state(
         state,
         "review-ready",
         "Registration could not complete and will be tried again",
         registration_error=detail,
         registration_failure=failure,
-        registration_retry_after=utc_after(REGISTRATION_RETRY_BACKOFF_SECONDS),
+        registration_retry_after=utc_after(
+            REGISTRATION_HOLDER_RETRY_SECONDS
+            if keeps and attempts <= 1
+            else REGISTRATION_RETRY_BACKOFF_SECONDS
+        ),
         **counted,
     )
+    return backed_off if keeps else _release_unused_allocation(backed_off)
 
 
 # A review runs six model passes over a Lean repository. Anything faster than
@@ -10311,13 +10358,13 @@ def _delivered_review_needs_rerun(record: dict[str, Any]) -> bool:
     )
 
 
-def submissions_needing_work() -> tuple[
+def submissions_needing_work(records: list[dict[str, Any]] | None = None) -> tuple[
     list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]],
     list[dict[str, Any]], list[dict[str, Any]],
 ]:
     """Split every live submission by what the next step for it would be."""
     to_review, to_register, to_finalize, exhausted, cooling = [], [], [], [], []
-    for record in open_submissions():
+    for record in open_submissions() if records is None else records:
         if record.get("registered_entry"):
             continue
         status = record.get("status")
@@ -12018,6 +12065,28 @@ def _registrable_now(record: dict[str, Any] | None) -> bool:
     )
 
 
+def _registration_retry_seconds(
+    records: list[dict[str, Any]], only: set[str]
+) -> float | None:
+    now = dt.datetime.now(dt.UTC)
+    waits = []
+    for record in records:
+        stamp = record.get("registration_retry_after")
+        if (
+            (only and record.get("id") not in only)
+            or record.get("registered_entry")
+            or record.get("status") != "review-ready"
+            or record.get("visibility", "public") != "public"
+            or record.get("registration_consent") is not True
+            or record.get("registration_pr")
+            or _before_now(stamp)
+        ):
+            continue
+        moment = dt.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
+        waits.append((moment - now).total_seconds())
+    return max(0.0, min(waits)) if waits else None
+
+
 def auto_registrations(args: argparse.Namespace) -> int:
     """The registration job: finalize and register consented submissions.
 
@@ -12055,16 +12124,20 @@ def auto_registrations(args: argparse.Namespace) -> int:
     failures = 0
     advanced = 0
     registered = 0
-    attempted: set[str] = set()
+    tries: dict[str, int] = {}
+    deferred_at: dict[str, int] = {}
+    held_back: dict[str, dict[str, Any]] = {}
     finalized: set[str] = set()
-    left: list[dict[str, Any]] = []
+    unstarted: list[dict[str, Any]] = []
+    cooling_beyond_pass = False
     spent = lambda: (  # noqa: E731
         time.monotonic() >= start_by or credential_left() < REGISTRATION_START_RESERVE_SECONDS
     )
     while True:
-        if attempted and spent():
+        if tries and spent():
             break  # the next run reads the queue afresh, with a fresh credential
-        _, to_register, to_finalize, _, _ = submissions_needing_work()
+        records = open_submissions()
+        _, to_register, to_finalize, _, _ = submissions_needing_work(records)
         if only:
             to_register = [record for record in to_register if record["id"] in only]
             to_finalize = [record for record in to_finalize if record["id"] in only]
@@ -12081,21 +12154,37 @@ def auto_registrations(args: argparse.Namespace) -> int:
                     record, "finalizing", error,
                     f"error: finalizing {record['id']} failed: {error}", file=sys.stderr,
                 )
-        queue = [record for record in to_register if record["id"] not in attempted]
+        queue = [
+            record for record in to_register
+            if tries.get(record["id"], 0) < REGISTRATION_ATTEMPT_LIMIT
+            and deferred_at.get(record["id"], -1) < advanced
+        ]
         if len(queue) > 1:
             # As in a review pass: a holder that died with its allocation
             # durable goes first, or every later entry finds the lock held.
             ownership = {record["id"]: _registration_owns_lock(record) for record in queue}
             queue.sort(key=lambda record: not ownership[record["id"]])
         if not queue:
-            break
+            wait = _registration_retry_seconds(records, only)
+            if wait is None:
+                break
+            if (
+                time.monotonic() + wait > start_by
+                or credential_left() - wait < REGISTRATION_START_RESERVE_SECONDS
+            ):
+                cooling_beyond_pass = True
+                break
+            print(f"waiting {wait:.0f}s for a registration retry backoff to lapse")
+            time.sleep(min(max(wait, 1.0), REGISTRATION_IDLE_POLL_SECONDS))
+            continue
         for position, record in enumerate(queue):
             if spent():
-                left.extend(queue[position:])
+                unstarted.extend(queue[position:])
                 break
-            attempted.add(record["id"])
+            tries[record["id"]] = tries.get(record["id"], 0) + 1
             fresh = submission_state(record["id"])
             if not _registrable_now(fresh):
+                tries[record["id"]] = REGISTRATION_ATTEMPT_LIMIT
                 continue
             outcome = register_one(
                 fresh,
@@ -12107,18 +12196,25 @@ def auto_registrations(args: argparse.Namespace) -> int:
             failures += outcome.failed
             registered += outcome.advanced and not outcome.failed
             if outcome.deferred:
-                left.append(fresh)
+                tries[record["id"]] -= 1
+                deferred_at[record["id"]] = advanced
+                held_back[record["id"]] = fresh
+                continue
+            held_back.pop(record["id"], None)
+            if not outcome.failed:
+                tries[record["id"]] = REGISTRATION_ATTEMPT_LIMIT
         else:
             continue  # the list is spent: read the queue again for newer consent
         break
 
-    print(f"registration pass: {len(attempted)} attempted, {registered} advanced without "
+    left = [*held_back.values(), *(r for r in unstarted if r["id"] not in held_back)]
+    print(f"registration pass: {len(tries)} attempted, {registered} advanced without "
           f"failure, {failures} failed, {len(left)} left, "
           f"{time.monotonic() - began:.0f}s")
     if left:
         print(f"{len(left)} registration(s) left for a later pass: "
               f"{', '.join(record['id'] for record in left[:50])}")
-    if getattr(args, "self_dispatch", False) and advanced and left:
+    if getattr(args, "self_dispatch", False) and advanced and (left or cooling_beyond_pass):
         request_another_pass(
             depth, None, workflow=REGISTRATION_WORKFLOW, limit=MAX_REGISTRATION_PASSES
         )
