@@ -2383,6 +2383,108 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                 synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
             )
 
+    def blocking_requests_fixture(self):
+        """A review with one failed check and one check #212 downgraded."""
+        synthesis, passes, rubric = self.review_policy_fixture()
+        steps = {step["id"]: step for step in rubric["steps"]}
+        passes[0] = cli.without_non_blocking_failure(
+            self.step_result("metadata", {"clarity": 3, "provenance": 4}, outcome="failure"),
+            steps["metadata"],
+            rubric,
+        )
+        passes[0]["findings"][0]["message"] = (
+            "The docstring for Gundersen8.meromorphic_eight describes the fibers as "
+            "codiscrete, although the union of the three fibers over each value is closed "
+            "and discrete."
+        )
+        passes[1] = self.step_result(
+            "statement_alignment", {"statement_alignment": 2}, outcome="failure"
+        )
+        passes[1]["findings"][0]["message"] = (
+            "The abstract says the theorem bounds the CGLMP deficit by nonprojectivity from "
+            "above. Lean proves a lower bound on the Fourier-phase value minus the Bell value."
+        )
+        error_request = (
+            "Describe the CGLMP result as a lower bound on the Fourier-phase value minus the "
+            "Bell value."
+        )
+        warning_request = (
+            "Revise the Gundersen8.meromorphic_eight docstring to describe the three fibers "
+            "over each value as closed and discrete."
+        )
+        synthesis.update(
+            outcome="revision_required",
+            scores=cli.pass_scores(passes, rubric),
+            warnings=[item["message"] for result in passes for item in result["findings"]],
+            requested_changes=[warning_request, error_request],
+        )
+        return synthesis, passes, rubric, error_request, warning_request
+
+    def test_only_a_failed_checks_findings_become_requested_changes(self):
+        synthesis, passes, rubric, error_request, _warning = self.blocking_requests_fixture()
+        with contextlib.redirect_stderr(io.StringIO()):
+            kept = cli.with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
+        self.assertEqual(kept["requested_changes"], [error_request])
+        self.assertEqual(kept["outcome"], "revision_required")
+        self.assertEqual(kept["warnings"], synthesis["warnings"], "every finding stays a warning")
+        self.assertEqual(len(synthesis["requested_changes"]), 2, "synthesis is not mutated")
+        validate_synthesis_policy(kept, passes=passes, rubric=rubric, mechanical={"status": "pass"})
+        # A rejection keeps its outcome too.
+        synthesis["outcome"] = "rejected"
+        with contextlib.redirect_stderr(io.StringIO()):
+            kept = cli.with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
+        self.assertEqual((kept["outcome"], kept["requested_changes"]), ("rejected", [error_request]))
+
+    def test_a_revision_is_never_left_without_a_requested_change(self):
+        synthesis, passes, rubric, _error, warning_request = self.blocking_requests_fixture()
+        synthesis["requested_changes"] = [warning_request]
+        # The rule would drop the only request and leave a revision that says
+        # nothing to fix, so the list is left as synthesis wrote it.
+        self.assertEqual(
+            cli.blocking_requests.error_backed_requests(
+                [warning_request], [item for result in passes for item in result["findings"]]
+            ),
+            [],
+        )
+        kept = cli.with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
+        self.assertEqual(kept["requested_changes"], [warning_request])
+        validate_synthesis_policy(kept, passes=passes, rubric=rubric, mechanical={"status": "pass"})
+
+    def test_without_a_failed_check_nothing_is_requested_and_no_outcome_is_softened(self):
+        synthesis, passes, rubric, _error, warning_request = self.blocking_requests_fixture()
+        passes[1] = self.step_result("statement_alignment", {"statement_alignment": 4})
+        synthesis.update(
+            scores=cli.pass_scores(passes, rubric),
+            warnings=[item["message"] for result in passes for item in result["findings"]],
+        )
+        # A revision request with nothing blocking is refused, not turned into
+        # an acceptance.
+        with self.assertRaisesRegex(ReviewerError, "revision outcome requires a failed check"):
+            cli.with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
+        # A rejection stays a rejection and requests nothing.
+        synthesis["outcome"] = "rejected"
+        with contextlib.redirect_stderr(io.StringIO()):
+            kept = cli.with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
+        self.assertEqual((kept["outcome"], kept["requested_changes"]), ("rejected", []))
+        # A neutral review that still listed a warning as a change is valid
+        # once the change is dropped, where before it failed validation.
+        synthesis.update(outcome="neutral", requested_changes=[warning_request])
+        with self.assertRaisesRegex(ReviewerError, "cannot request changes"):
+            validate_synthesis_policy(
+                synthesis, passes=passes, rubric=rubric, mechanical={"status": "pass"}
+            )
+        with contextlib.redirect_stderr(io.StringIO()):
+            kept = cli.with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
+        self.assertEqual((kept["outcome"], kept["requested_changes"]), ("neutral", []))
+        validate_synthesis_policy(kept, passes=passes, rubric=rubric, mechanical={"status": "pass"})
+
+    def test_a_legacy_rubric_keeps_its_requested_changes(self):
+        synthesis, passes, rubric, _error, _warning = self.blocking_requests_fixture()
+        rubric["schema_version"] = cli.CURRENT_RUBRIC_VERSION - 1
+        self.assertIs(
+            cli.with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric), synthesis
+        )
+
     def test_authors_canonicalize_contact_identifiers(self):
         checked_at = "2026-08-31T12:00:00Z"
         ada = "0000-0002-0201-310X"
