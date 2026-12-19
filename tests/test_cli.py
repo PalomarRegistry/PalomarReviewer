@@ -9512,6 +9512,10 @@ class RunReviewAccountingTests(unittest.TestCase):
                 ),
                 schema_in_prompt=True,
                 cache_breakpoints=(),
+                step="synthesis",
+                raw_location=cli.raw_output_location(
+                    Path(directory).resolve(), work / "raw" / "synthesis.txt"
+                ),
             )
             credential_backstop.assert_called_once_with(
                 {}, context="the synthesis review pass"
@@ -9579,6 +9583,10 @@ class RunReviewAccountingTests(unittest.TestCase):
                 prompt_cache_key=engine_execution.prompt_cache_key(policy_commit="a" * 40, model=None),
                 schema_in_prompt=True,
                 cache_breakpoints=(),
+                step="literature_notability",
+                raw_location=cli.raw_output_location(
+                    Path(directory).resolve(), work / "raw" / "literature_notability.txt"
+                ),
             )
 
     def test_engine_identity_failure_keeps_the_cli_error_contract(self):

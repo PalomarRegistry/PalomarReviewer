@@ -48,7 +48,9 @@ from .errors import (
     RegistrationDeferred,
     RenderPending,
     RenderRequestError,
+    ReviewCheckError,
     ReviewerError,
+    ReviewPassError,
     SourceUnavailableError,
     SubmitterRenderabilityError,
 )
@@ -734,6 +736,132 @@ def refuse_engine_credential(document: Any, *, context: str) -> None:
             )
 
 
+# The phrases the status page reads as Palomar being out of API credit
+# (PalomarServer `reviewServiceIssue`). An output prefix that contains one is
+# withheld, so model text cannot show a submitter an outage that is not there.
+SERVER_CREDIT_NOTICE_RE = re.compile(
+    r"\b(?:no credits remaining|credit balance exhausted|credit_balance_exhausted)\b",
+    re.IGNORECASE,
+)
+
+
+def quotable_output_prefix(prefix: str) -> str:
+    """How an error quotes the start of a failed pass's output.
+
+    The prefix is already one line of at most 200 printable characters
+    (`engine.output_prefix`). It is withheld if it holds anything
+    `refuse_engine_credential` would refuse, or a provider credit message,
+    which `credit_exhausted_error` and the status page would both mistake for
+    a real outage.
+    """
+    if not prefix:
+        return "output is empty"
+    try:
+        refuse_engine_credential(prefix, context="a failed pass's output")
+    except ReviewerError:
+        return "output prefix withheld: it matches a credential"
+    if CREDIT_EXHAUSTED_RE.search(prefix) or SERVER_CREDIT_NOTICE_RE.search(prefix):
+        return "output prefix withheld: it quotes a provider credit message"
+    return f"output begins: {json.dumps(prefix, ensure_ascii=False)}"
+
+
+def review_pass_error(
+    failure: engine_execution.PassFailure, *, quote_output: bool = True
+) -> ReviewPassError:
+    """The CLI's error for a failed pass, quoting the start of its output.
+
+    The prefix goes into the error's text, so it reaches State's private
+    `review_error` (or, for a confidential submission, the private bucket),
+    and the Actions log of a public submission. `log_record_failure` prints
+    only `summary` for a confidential one.
+    """
+    parts = [failure.summary()]
+    if quote_output and failure.output_prefix is not None:
+        parts.append(quotable_output_prefix(failure.output_prefix))
+    message = "; ".join(parts)
+    if failure.detail:
+        message += f"; detail: {failure.detail}"
+    return ReviewPassError(
+        message, summary=failure.summary(), error_class=failure.error_class, step=failure.step
+    )
+
+
+def review_packets_artifact() -> str | None:
+    """The artifact this workflow run uploads the review workspace as, if any.
+
+    State's `reviewer.yml` uploads it as `review-packets-<run id>` and its
+    `reviewer-canary.yml` as `reviewer-canary-<run id>`.
+    """
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if not run_id.isdigit():
+        return None
+    workflow = os.environ.get("GITHUB_WORKFLOW_REF", "")
+    name = "reviewer-canary" if "/reviewer-canary.yml@" in workflow else "review-packets"
+    return f"{name}-{run_id}"
+
+
+def raw_output_location(root: Path, raw_path: Path) -> str:
+    """Where an operator finds a pass's raw output, said without quoting it."""
+    try:
+        relative = raw_path.resolve().relative_to(root.resolve())
+    except ValueError:
+        # `submission_workspace` keeps a confidential submission's workspace
+        # outside the uploaded work directory.
+        return "in the runner's confidential workspace only (never uploaded)"
+    artifact = review_packets_artifact()
+    if artifact is None:
+        return f"at {raw_path}"
+    return f"in artifact {artifact} at {relative.as_posix()}"
+
+
+def rejected_pass_error(
+    error: ReviewerError,
+    *,
+    step: str,
+    engine: str,
+    raw_path: Path,
+    raw_location: str,
+    reused: bool,
+    quote_output: bool = True,
+) -> ReviewPassError:
+    """A pass whose well-formed result one of the reviewer's checks refused."""
+    output = None
+    if not reused and raw_path.is_file() and not raw_path.is_symlink():
+        output = raw_path.read_text(encoding="utf-8", errors="replace")
+    if isinstance(error, ReviewCheckError):
+        reason, detail = error.reason, error.detail
+    else:
+        reason, detail = str(error), None
+    if reused:
+        reason += " (in the result an earlier attempt kept)"
+    failure = engine_execution.PassFailure(
+        reason,
+        step=step,
+        engine=engine,
+        error_class=engine_execution.RESULT_REJECTED,
+        exit_status=None if output is None else 0,
+        output=output,
+        raw_location=None if output is None else raw_location,
+        detail=detail,
+    )
+    return review_pass_error(failure, quote_output=quote_output)
+
+
+def pass_spend(step: str, usage: dict[str, Any]) -> list[dict[str, Any]]:
+    """The spend entries of one pass: any rejected attempt, then the answer.
+
+    A retried pass was billed for both attempts, so the rejected one is its
+    own entry, marked `"attempt": "rejected"`, which the cost monitor prices
+    like any other.
+    """
+    rejected = usage.get("rejected_attempts") or []
+    kept = {key: value for key, value in usage.items() if key != "rejected_attempts"}
+    return [
+        *({"step": step, "attempt": "rejected", **item} for item in rejected),
+        {"step": step, **kept},
+    ]
+
+
 def validate_rubric(rubric: dict[str, Any]) -> None:
     version = rubric.get("schema_version")
     if (
@@ -1122,6 +1250,48 @@ def with_blocking_requested_changes(
     return {**synthesis, "requested_changes": kept}
 
 
+# How many missing or extra names a coverage failure lists, and how much of
+# each it repeats.
+COVERAGE_NAMES_SHOWN = 5
+COVERAGE_NAME_CHARACTERS = 80
+
+
+def coverage_difference(expected: list[Any], actual: Any, noun: str) -> tuple[str, str | None]:
+    """How a returned coverage list differs from the expected one.
+
+    The first part gives counts only and quotes nothing; the second names what
+    is missing and what is extra, at most `COVERAGE_NAMES_SHOWN` of each.
+    """
+    if not isinstance(actual, list):
+        return f"expected {len(expected)} {noun}, returned no list", None
+    missing = [name for name in expected if name not in actual]
+    extra = [name for name in actual if name not in expected]
+    duplicated = len(actual) - len({json.dumps(name, sort_keys=True) for name in actual})
+    counts = (
+        f"expected {len(expected)} {noun}, returned {len(actual)}; "
+        f"{len(missing)} missing, {len(extra)} extra"
+    )
+    if duplicated:
+        counts += f", {duplicated} repeated"
+    if not missing and not extra and not duplicated:
+        counts += "; the same names in a different order"
+
+    def named(items: list[Any]) -> str:
+        shown = [
+            engine_execution.output_prefix(
+                item if isinstance(item, str) else json.dumps(item), COVERAGE_NAME_CHARACTERS
+            )
+            for item in items[:COVERAGE_NAMES_SHOWN]
+        ]
+        more = len(items) - len(shown)
+        return ", ".join(shown) + (f" and {more} more" if more else "")
+
+    names = "; ".join(
+        f"{label}: {named(items)}" for label, items in (("missing", missing), ("extra", extra)) if items
+    )
+    return counts, names or None
+
+
 def validate_declaration_coverage(
     result: dict[str, Any], step: dict[str, Any], mechanical: dict[str, Any]
 ) -> None:
@@ -1134,9 +1304,11 @@ def validate_declaration_coverage(
     ]
     actual = result.get("declarations_checked")
     if actual != expected:
-        raise ReviewerError(
+        counts, names = coverage_difference(expected, actual, "declarations")
+        raise ReviewCheckError(
             f"{step['id']} declaration coverage must exactly match every Comparator-selected "
-            "theorem and definition, in configuration order"
+            f"theorem and definition, in configuration order: {counts}",
+            names,
         )
 
 
@@ -1152,9 +1324,11 @@ def validate_classification_coverage(
         *(f"msc2020:{item['code']}" for item in classification.get("msc2020", [])),
     ]
     if result.get("codes_checked") != expected:
-        raise ReviewerError(
+        counts, names = coverage_difference(expected, result.get("codes_checked"), "codes")
+        raise ReviewCheckError(
             "classification code coverage must exactly match every submitted arXiv and "
-            "MSC2020 code, in metadata order"
+            f"MSC2020 code, in metadata order: {counts}",
+            names,
         )
 
 
@@ -1170,9 +1344,11 @@ def validate_description_coverage(
     coverage = result.get("description_coverage")
     actual = [item.get("declaration") for item in coverage] if isinstance(coverage, list) else []
     if actual != expected:
-        raise ReviewerError(
+        counts, names = coverage_difference(expected, actual, "declarations")
+        raise ReviewCheckError(
             "statement_alignment description coverage must exactly match every "
-            "Comparator-selected declaration in configuration order"
+            f"Comparator-selected declaration in configuration order: {counts}",
+            names,
         )
     if any(item.get("coverage") == "missing" for item in coverage) and check_outcome(result) != "failure":
         raise ReviewerError("missing project-description coverage requires a failed pass")
@@ -4605,16 +4781,20 @@ def log_record_failure(
     printed. An exception's text can quote a confidential submission's paths,
     declarations or renderer output, and State's Actions logs are kept and
     shared with public passes, so a confidential record gets only its id, the
-    step and the exception's class. Anything but a plainly public record is
-    treated as confidential.
+    step and the exception's class, and for a failed review pass the
+    `ReviewPassError.summary`, which quotes nothing. Anything but a plainly
+    public record is treated as confidential.
     """
     public = isinstance(record, dict) and record.get("visibility", "public") == "public"
     if public:
         print(message, file=file)
         return
     submission_id = record.get("id") if isinstance(record, dict) else None
+    # A failed review pass also says which pass, how, and where its output is
+    # kept, none of which quotes the submission or the model.
+    summary = error.summary if isinstance(error, ReviewPassError) else None
     print(f"error: {what} of confidential submission {submission_id} failed "
-          f"({type(error).__name__})", file=file)
+          f"({type(error).__name__})" + (f": {summary}" if summary else ""), file=file)
 
 
 def recovery_state(submission_id: str) -> dict[str, Any] | None:
@@ -7701,6 +7881,8 @@ def run_review(args: argparse.Namespace) -> int:
         load_review_checkpoint(work, args.submission, resume_binding) if resuming else {}
     )
     completed: list[dict[str, Any]] = []
+    engine_label = f"{args.engine}:{args.model}" if args.model else args.engine
+    synthesis_rejected: dict[str, Any] = {}
     # Set once a check makes the rejection certain; see `mandatory_reject_stop`.
     skipped: list[str] | None = None
     for step in rubric["steps"]:
@@ -7734,6 +7916,14 @@ def run_review(args: argparse.Namespace) -> int:
             if step["id"] != "synthesis"
             else None
         )
+        raw_path = work / "raw" / f"{step['id']}.txt"
+        rejected = {
+            "step": step["id"],
+            "engine": engine_label,
+            "raw_path": raw_path,
+            "raw_location": raw_output_location(root, raw_path),
+            "reused": reused is not None,
+        }
         if reused is not None:
             result, usage = reused
             print(f"Reusing the {step['id']} pass an earlier attempt completed.", file=sys.stderr)
@@ -7746,14 +7936,18 @@ def run_review(args: argparse.Namespace) -> int:
                     model=args.model,
                     cwd=work / "source",
                     schema=result_schema,
-                    raw_path=work / "raw" / f"{step['id']}.txt",
+                    raw_path=raw_path,
                     allow_network=step["id"] == "literature_notability",
                     reasoning_effort=args.reasoning_effort,
                     libraries=(work / "libraries") if libraries else None,
                     prompt_cache_key=cache_key,
                     schema_in_prompt=True,
                     cache_breakpoints=prompt_cache_breakpoints(prompt, layout),
+                    step=step["id"],
+                    raw_location=rejected["raw_location"],
                 )
+            except engine_execution.PassFailure as error:
+                raise review_pass_error(error) from error
             except engine_execution.EngineError as error:
                 # ReviewerError is the CLI's single operational failure contract;
                 # the engine module has no dependency back into this monolith.
@@ -7762,17 +7956,28 @@ def run_review(args: argparse.Namespace) -> int:
         # credential fails as that pass, before its findings are quoted into
         # the prompt for the next one and before a dry run prints the assembled
         # review to a run log.
-        refuse_engine_credential(result, context=f"the {step['id']} review pass")
-        spend.append({"step": step["id"], **usage})
+        try:
+            refuse_engine_credential(result, context=f"the {step['id']} review pass")
+        except ReviewerError as error:
+            # Its output is the one thing this error must not quote.
+            raise rejected_pass_error(error, quote_output=False, **rejected) from error
+        spend.extend(pass_spend(step["id"], usage))
         if step["id"] == "synthesis":
             synthesis = result
+            synthesis_rejected = rejected
         else:
-            if result["step"] != step["id"]:
-                raise ReviewerError(f"engine returned step {result['step']!r}, expected {step['id']!r}")
-            result = without_non_blocking_failure(result, step, rubric)
-            validate_declaration_coverage(result, step, mechanical)
-            validate_description_coverage(result, step, mechanical)
-            validate_classification_coverage(result, step, mechanical)
+            try:
+                if result["step"] != step["id"]:
+                    raise ReviewCheckError(
+                        "engine returned a different step from the one it was asked for",
+                        f"{result['step']!r}, expected {step['id']!r}",
+                    )
+                result = without_non_blocking_failure(result, step, rubric)
+                validate_declaration_coverage(result, step, mechanical)
+                validate_description_coverage(result, step, mechanical)
+                validate_classification_coverage(result, step, mechanical)
+            except ReviewerError as error:
+                raise rejected_pass_error(error, **rejected) from error
             passes.append(result)
             write_json(work / "passes" / f"{step['id']}.json", result)
             if resuming:
@@ -7799,13 +8004,16 @@ def run_review(args: argparse.Namespace) -> int:
     )
     write_json(work / "spend.json", accounting)
     print(usage_accounting.spend_summary(accounting), file=sys.stderr)
-    synthesis = with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
-    validate_synthesis_policy(
-        synthesis,
-        passes=passes,
-        rubric=rubric,
-        mechanical=mechanical,
-    )
+    try:
+        synthesis = with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
+        validate_synthesis_policy(
+            synthesis,
+            passes=passes,
+            rubric=rubric,
+            mechanical=mechanical,
+        )
+    except ReviewerError as error:
+        raise rejected_pass_error(error, **synthesis_rejected) from error
     mechanical_url = (work / "mechanical-report-url").read_text().strip()
     final = normalize_final(
         synthesis,

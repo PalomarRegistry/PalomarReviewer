@@ -900,6 +900,33 @@ schema allows only as null; such a key is filled in as null before validation.
 A missing score the pass owns, or any other missing property, still fails. The
 `claude` and custom command engines are given their pass's schema as before.
 
+An answer that is still not one JSON object is asked for once more, in the
+same pass: the request is sent again unchanged, so it shares its cached prefix,
+followed by the rejected answer and a short request for only the JSON object.
+Both attempts are billed, so the rejected one is its own `spend.json` entry,
+marked `"attempt": "rejected"`. If the retry is not a JSON object either, the
+pass fails. Every failed pass, whatever the cause, raises an error that names
+its failure class, the pass, the engine, its exit status, the length of its
+output and where the raw output is kept (the `review-packets-<run id>` artifact
+and path, or the confidential workspace, which is never uploaded):
+
+```text
+engine_refusal: the literature_notability pass failed, after one retry asking for only the JSON object: review engine did not return a JSON object, and its answer reads as a refusal (engine codex:gpt-6-sol, exit 0, output 47 characters, raw output in artifact review-packets-123 at abcdefghijkl/raw/literature_notability.txt); output begins: "I'm sorry, but I can't help with that request."
+```
+
+The classes are `engine_fault` (the engine or the runner failed, or the answer
+was not a JSON object or did not match its schema), `engine_refusal` (after the
+retry, the answer is short, does not start a JSON value and declines the task
+in the first person near its start; the submission needs an operator to review
+it by hand) and `result_rejected` (a well-formed answer one of the reviewer's
+checks refused, such as declaration coverage, which also gives the expected and
+returned counts and names what is missing or extra). The text after the
+summary may quote the start of the output, at most 200 characters with control
+characters removed and withheld if it holds a credential or a provider credit
+message. It reaches the private `review_error` and, for a public submission,
+State's Actions log. A confidential submission's log line gets the summary
+alone, and its `review_error` goes to the private bucket as before.
+
 Two details are the difference between a boundary and the appearance of one.
 The trusted reviewer, not the broker child, binds the loopback port and holds
 it for the whole pass: a broker that dies leaves a port nothing else can take,
@@ -1031,7 +1058,7 @@ policy/                        # detached policy commit
 libraries/                     # Lean sources of the Challenge's pinned libraries, mounted read-only at /libraries
 libraries.json                 # repository and exact revision of each checked-out library
 prompts/                       # fully rendered prompts
-raw/                           # exact engine final messages
+raw/                           # exact engine final messages, a retried pass's rejected one, and a failed pass's stderr
 passes/                        # normalized per-pass JSON
 spend.json                     # raw turn-aggregate usage evidence and broker counts; no historical USD value
 review.json                    # schema-validated final report

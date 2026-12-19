@@ -31,8 +31,10 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,181 @@ from . import usage as usage_accounting
 
 class EngineError(RuntimeError):
     """An engine configuration, containment, or execution failure."""
+
+
+class EngineProcessError(EngineError):
+    """An engine process that failed, with what it had written by then.
+
+    `exit_status` is the process's status, or None when it never exited on its
+    own (a timeout) or never started. The text is the same as before, so the
+    provider's own sentence (an out-of-credit refusal, say) is still in it.
+    """
+
+    def __init__(
+        self,
+        summary: str,
+        *,
+        exit_status: int | None,
+        stdout: str | None = None,
+        stderr: str | None = None,
+        detail: str | None = None,
+        timed_out: bool = False,
+    ) -> None:
+        super().__init__(f"{summary}: {detail}" if detail else summary)
+        self.summary = summary
+        self.detail = detail
+        self.exit_status = exit_status
+        self.stdout = stdout
+        self.stderr = stderr
+        self.timed_out = timed_out
+
+
+# What kind of failure a review pass met, as `review_error` records it.
+# `engine_fault` is everything the engine or this runner got wrong: a failed or
+# timed-out process, a broken boundary, an answer that is not a JSON object or
+# does not match its schema. `engine_refusal` is an answer that is still not a
+# JSON object after one retry and reads as the model declining the task: no
+# retry fixes that, and an operator has to review the submission by hand.
+# `result_rejected` is a well-formed answer the reviewer's own checks refused,
+# such as a declaration-coverage list that does not match the Comparator's.
+ENGINE_FAULT = "engine_fault"
+ENGINE_REFUSAL = "engine_refusal"
+RESULT_REJECTED = "result_rejected"
+FAILURE_CLASSES = (ENGINE_FAULT, ENGINE_REFUSAL, RESULT_REJECTED)
+# The most of a failed pass's output an error repeats.
+OUTPUT_PREFIX_CHARACTERS = 200
+
+
+def output_prefix(text: str, limit: int = OUTPUT_PREFIX_CHARACTERS) -> str:
+    """The start of `text` as one printable line of at most `limit` characters.
+
+    Every run of control, format or other non-printing characters (newlines,
+    tabs, escape sequences, bidirectional overrides) becomes one space, so the
+    prefix cannot start a new log line, issue a workflow command, recolour a
+    terminal or reorder what an operator reads.
+    """
+    kept: list[str] = []
+    gap = False
+    for character in text:
+        if unicodedata.category(character).startswith(("C", "Z")) and character != " ":
+            gap = True
+            continue
+        if character == " ":
+            gap = True
+            continue
+        if gap and kept:
+            kept.append(" ")
+        gap = False
+        kept.append(character)
+        if len(kept) >= limit:
+            break
+    return "".join(kept)[:limit]
+
+
+# A refusal is short, is not the start of a JSON value, and says in the first
+# person near its start that the model will not do the task. Prose that
+# discusses the task, reports what it could not find, or wraps a JSON object is
+# not one. The test is deliberately narrow: a false refusal sends a review to
+# an operator as a policy question when it was a formatting slip.
+REFUSAL_MAX_CHARACTERS = 1500
+REFUSAL_WINDOW_CHARACTERS = 400
+REFUSAL_PATTERN = re.compile(
+    r"\bI\s*(?:can(?:'t|not)|won't|will not|(?:'m|am)\s+(?:unable|not able)\s+to)\s+"
+    r"(?:help|assist|comply|fulfil+|do that|do this|continue with|take part in|engage with)\b"
+    r"|\bI\s+(?:must|have to)\s+(?:respectfully\s+)?decline\b",
+    re.IGNORECASE,
+)
+
+
+def looks_like_refusal(text: str) -> bool:
+    """Whether a non-JSON answer reads as the model declining the task."""
+    stripped = text.strip()
+    if not stripped or len(stripped) > REFUSAL_MAX_CHARACTERS or stripped[0] in "{[`":
+        return False
+    window = stripped[:REFUSAL_WINDOW_CHARACTERS].replace("\u2019", "'").replace("\u2018", "'")
+    return REFUSAL_PATTERN.search(window) is not None
+
+
+class NotJsonObjectError(EngineError):
+    """An answer that is not one JSON object, after the retry if there was one."""
+
+    def __init__(self, message: str, *, refusal: bool = False) -> None:
+        super().__init__(message)
+        self.error_class = ENGINE_REFUSAL if refusal else ENGINE_FAULT
+
+
+@dataclass
+class PassEvidence:
+    """What one pass left behind, kept so that a failure can say what it was."""
+
+    exit_status: int | None = None
+    output: str | None = None
+    retried: bool = False
+
+
+class PassFailure(EngineError):
+    """A review pass that failed, said in a form an operator can act on.
+
+    `str()` is the summary and any engine diagnostic: the failure class, the
+    pass, the engine, its exit status, how long its output was and where that
+    output is kept. The start of the output is in `output_prefix` and is not in
+    `str()`, because the output is model text about the submission and only the
+    caller knows which of its destinations may hold that.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        step: str,
+        engine: str,
+        error_class: str = ENGINE_FAULT,
+        exit_status: int | None = None,
+        output: str | None = None,
+        raw_location: str | None = None,
+        detail: str | None = None,
+        retried: bool = False,
+    ) -> None:
+        if error_class not in FAILURE_CLASSES:
+            raise ValueError(f"unknown review failure class {error_class!r}")
+        self.reason = reason
+        self.step = step
+        self.engine = engine
+        self.error_class = error_class
+        self.exit_status = exit_status
+        self.output_length = None if output is None else len(output)
+        self.output_prefix = None if output is None else output_prefix(output)
+        self.raw_location = raw_location
+        self.detail = detail
+        self.retried = retried
+        super().__init__(self.summary() + (f": {detail}" if detail else ""))
+
+    def summary(self) -> str:
+        """One line with no model or submission text in it."""
+        exit_status = "no exit status" if self.exit_status is None else f"exit {self.exit_status}"
+        output = (
+            "no output" if self.output_length is None
+            else f"output {self.output_length} characters"
+        )
+        kept = self.raw_location or "not kept"
+        retried = ", after one retry asking for only the JSON object" if self.retried else ""
+        return (
+            f"{self.error_class}: the {self.step} pass failed{retried}: {self.reason} "
+            f"(engine {self.engine}, {exit_status}, {output}, raw output {kept})"
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "class": self.error_class,
+            "step": self.step,
+            "engine": self.engine,
+            "reason": self.reason,
+            "exit_status": self.exit_status,
+            "output_length": self.output_length,
+            "output_prefix": self.output_prefix,
+            "raw_location": self.raw_location,
+            "retried": self.retried,
+        }
 
 
 SYSTEM_RESOLUTION_PATHS = (
@@ -224,9 +401,9 @@ def parse_json(text: str) -> dict[str, Any]:
         try:
             result = json.loads(with_stray_backslashes_escaped(text))
         except json.JSONDecodeError:
-            raise EngineError("review engine did not return a JSON object") from None
+            raise NotJsonObjectError("review engine did not return a JSON object") from None
     if not isinstance(result, dict):
-        raise EngineError("review engine did not return a JSON object")
+        raise NotJsonObjectError("review engine did not return a JSON object")
     return result
 
 
@@ -495,16 +672,33 @@ def _run(
             # can read the launcher's environment. See above.
             env=sandbox_process_environment(),
         )
-    except subprocess.TimeoutExpired:
-        raise EngineError(
-            f"{' '.join(command[:3])} timed out after {timeout} seconds"
+    except subprocess.TimeoutExpired as error:
+        raise EngineProcessError(
+            f"{' '.join(command[:3])} timed out after {timeout} seconds",
+            exit_status=None,
+            stdout=_partial_text(error.stdout),
+            stderr=_partial_text(error.stderr),
+            timed_out=True,
         ) from None
     except (OSError, UnicodeError) as error:
         raise EngineError(f"could not run {' '.join(command[:3])}: {error}") from error
     if proc.returncode:
         detail = (proc.stderr or proc.stdout).strip()[-5000:]
-        raise EngineError(f"{' '.join(command[:3])} failed ({proc.returncode}): {detail}")
+        raise EngineProcessError(
+            f"{' '.join(command[:3])} failed ({proc.returncode})",
+            exit_status=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            detail=detail,
+        )
     return proc
+
+
+def _partial_text(value: str | bytes | None) -> str | None:
+    """What a timed-out process had written, which may arrive as bytes."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -941,6 +1135,8 @@ def _run_brokered_codex(
     libraries: Path | None = None,
     prompt_cache_key: str | None = None,
     cache_breakpoints: Sequence[int] = (),
+    events_path: Path | None = None,
+    evidence: PassEvidence | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """One Codex pass, authenticated only by a broker that outlives nothing.
 
@@ -1009,21 +1205,32 @@ def _run_brokered_codex(
                 os.write(write_fd, payload)
                 os.close(write_fd)
                 write_fd = -1
-                events = _run(
-                    isolated_command(
-                        "codex",
-                        argv,
-                        cwd=cwd,
-                        output_dir=engine_output,
-                        secret_args_fd=read_fd,
-                        libraries=libraries,
-                        broker_socket_dir=relay.socket_dir,
-                        relay_dir=relay.relay_dir,
-                    ),
-                    input_text=prompt,
-                    timeout=7200,
-                    pass_fds=(read_fd,),
-                ).stdout
+                try:
+                    events = _run(
+                        isolated_command(
+                            "codex",
+                            argv,
+                            cwd=cwd,
+                            output_dir=engine_output,
+                            secret_args_fd=read_fd,
+                            libraries=libraries,
+                            broker_socket_dir=relay.socket_dir,
+                            relay_dir=relay.relay_dir,
+                        ),
+                        input_text=prompt,
+                        timeout=7200,
+                        pass_fds=(read_fd,),
+                    ).stdout
+                except EngineProcessError as error:
+                    if events_path is not None and error.stdout:
+                        events_path.write_text(error.stdout, encoding="utf-8")
+                    raise
+                if events_path is not None:
+                    # Now, before the broker's own checks below can refuse
+                    # the pass and leave no record of what Codex did.
+                    events_path.write_text(events, encoding="utf-8")
+                if evidence is not None:
+                    evidence.exit_status = 0
             finally:
                 if write_fd != -1:
                     os.close(write_fd)
@@ -1092,6 +1299,170 @@ def with_unowned_scores(result: Any, schema: Mapping[str, Any]) -> Any:
     return {**result, "scores": {**result["scores"], **dict.fromkeys(unowned)}}
 
 
+def retry_prompt(request: str, previous: str) -> str:
+    """`request` again, followed by a short request for only the JSON object.
+
+    The original request comes first, unchanged, so the retry shares its
+    cached prefix. The earlier answer is quoted so that a model that wrapped
+    its object in prose, or fenced it twice, can return the object without
+    doing the pass again.
+    """
+    quoted = previous.strip()
+    if len(quoted) > RETRY_QUOTE_CHARACTERS:
+        quoted = quoted[:RETRY_QUOTE_CHARACTERS] + "\n[the rest of the earlier answer is omitted]"
+    return (
+        f"{request}\n# Follow-up\n\n"
+        "An earlier answer to this request was not one JSON object. It is quoted "
+        "between the lines below.\n\n"
+        f"-----\n{quoted}\n-----\n\n"
+        "Return only the JSON object the required result above asks for, in that "
+        "schema: no prose, no code fence, and nothing before or after the object.\n"
+    )
+
+
+# The most of a rejected answer a retry quotes back.
+RETRY_QUOTE_CHARACTERS = 20_000
+
+
+def _attempt(
+    request: str,
+    *,
+    engine: str,
+    command: str | None,
+    model: str | None,
+    cwd: Path,
+    schema: dict[str, Any],
+    raw_path: Path,
+    in_prompt: bool,
+    reasoning_effort: str | None,
+    allow_network: bool,
+    libraries: Path | None,
+    prompt_cache_key: str | None,
+    cache_breakpoints: Sequence[int],
+    evidence: PassEvidence,
+) -> tuple[str, dict[str, Any]]:
+    """Run the engine once on `request` and return its answer and usage.
+
+    The attempt's engine-output directory, event log and any stderr are kept
+    beside `raw_path` (`attempt_files`).
+    """
+    engine_output, events_path, stderr_path = attempt_files(raw_path)
+    if engine_output.is_symlink() or (engine_output.exists() and not engine_output.is_dir()):
+        raise EngineError("review engine-output path is not a real directory")
+    if engine_output.is_dir():
+        shutil.rmtree(engine_output)
+    engine_output.mkdir()
+    evidence.exit_status = None
+    evidence.output = None
+    try:
+        if engine == "codex":
+            schema_path = engine_output / "schema.json"
+            output_path = engine_output / "message.txt"
+            _write_json(schema_path, schema)
+            try:
+                events, broker_summary = _run_brokered_codex(
+                    request,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    cwd=cwd,
+                    engine_output=engine_output,
+                    schema_name=None if in_prompt else schema_path.name,
+                    output_name=output_path.name,
+                    libraries=libraries,
+                    prompt_cache_key=prompt_cache_key,
+                    cache_breakpoints=cache_breakpoints,
+                    events_path=events_path,
+                    evidence=evidence,
+                )
+            finally:
+                # Whatever Codex managed to write before it stopped is the
+                # pass's output, failed or not.
+                if output_path.is_file() and not output_path.is_symlink():
+                    evidence.output = output_path.read_text(encoding="utf-8", errors="replace")
+            evidence.exit_status = 0
+            events_path.write_text(events, encoding="utf-8")
+            usage = usage_accounting.codex_usage(events)
+            # Alongside the engine's own turn aggregate, never instead of it: the
+            # durable spend evidence stays what Codex reported, and this records
+            # what the boundary in front of it saw, including anything it refused.
+            usage["broker"] = broker_summary
+            if output_path.is_symlink() or not output_path.is_file():
+                raise EngineError("Codex did not create a regular final-message file")
+            text = output_path.read_text(encoding="utf-8")
+        elif engine == "claude":
+            argv = claude_arguments(schema=schema, model=model, allow_network=allow_network)
+            text = _run(
+                isolated_command(
+                    "claude", argv, cwd=cwd, output_dir=engine_output, libraries=libraries
+                ),
+                input_text=request,
+                timeout=7200,
+            ).stdout
+            usage = usage_accounting.unavailable_usage(engine)
+        elif engine == "command":
+            text = _run(
+                isolated_command(
+                    "command",
+                    custom_arguments(command or ""),
+                    cwd=cwd,
+                    output_dir=engine_output,
+                    libraries=libraries,
+                ),
+                input_text=request,
+                timeout=7200,
+            ).stdout
+            usage = usage_accounting.unavailable_usage(engine)
+        else:
+            # Keep this defensive branch aligned with validate_config if another
+            # engine is ever admitted there without an implementation here.
+            raise EngineError(f"unsupported engine: {engine}")
+    except EngineProcessError as error:
+        evidence.exit_status = error.exit_status
+        if engine != "codex":
+            # The Claude and custom engines answer on stdout.
+            evidence.output = error.stdout
+        if error.stderr:
+            stderr_path.write_text(error.stderr, encoding="utf-8")
+        raise
+    evidence.exit_status = 0
+    evidence.output = text
+    return text, usage
+
+
+def attempt_files(raw_path: Path, label: str = "") -> tuple[Path, Path, Path]:
+    """The engine-output directory, event log and stderr file of one attempt."""
+    stem = f"{raw_path.stem}.{label}" if label else raw_path.stem
+    name = f"{stem}{raw_path.suffix}"
+    return (
+        raw_path.parent / f".{name}.engine-output",
+        raw_path.parent / f"{stem}.events.jsonl",
+        raw_path.parent / f"{stem}.stderr.txt",
+    )
+
+
+def _set_aside_rejected_attempt(raw_path: Path, text: str) -> None:
+    """Keep the first attempt's files under `.rejected` names before the retry.
+
+    `raw_path` itself is removed, so that it only ever holds the answer of the
+    attempt a failure describes.
+    """
+    _save_raw(raw_path.with_name(f"{raw_path.stem}.rejected{raw_path.suffix}"), text)
+    raw_path.unlink(missing_ok=True)
+    for current, rejected in zip(attempt_files(raw_path), attempt_files(raw_path, "rejected"), strict=True):
+        if rejected.is_symlink() or rejected.is_file():
+            rejected.unlink()
+        elif rejected.is_dir():
+            shutil.rmtree(rejected)
+        if current.exists() and not current.is_symlink():
+            current.rename(rejected)
+
+
+def _save_raw(path: Path, text: str) -> None:
+    if path.is_symlink():
+        raise EngineError("review raw-output path became symbolic")
+    path.write_text(text, encoding="utf-8")
+
+
 def _execute(
     prompt: str,
     *,
@@ -1101,6 +1472,7 @@ def _execute(
     cwd: Path,
     schema: dict[str, Any],
     raw_path: Path,
+    evidence: PassEvidence,
     reasoning_effort: str | None = None,
     allow_network: bool = False,
     libraries: Path | None = None,
@@ -1120,75 +1492,55 @@ def _execute(
     shares with other passes ends. With a cache key, the broker marks each as
     an explicit provider cache breakpoint (`broker.with_cache_breakpoints`);
     other engines ignore them.
+
+    An answer that is not one JSON object is asked for once more
+    (`retry_prompt`). The first attempt's answer, event log and engine output
+    are kept under `<step>.rejected` names beside `raw_path`, and `raw_path`
+    holds the retry's answer. The retry's usage is the
+    pass's usage, and the first attempt's is listed under `rejected_attempts`,
+    because both were billed.
     """
     validate_config(engine, command)
     in_prompt = engine == "codex" and schema_in_prompt
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_path.is_symlink() or (raw_path.exists() and not raw_path.is_file()):
         raise EngineError("review raw-output path is not a regular file")
-    usage = usage_accounting.unavailable_usage(engine)
-    engine_output = raw_path.parent / f".{raw_path.name}.engine-output"
-    if engine_output.is_symlink() or (engine_output.exists() and not engine_output.is_dir()):
-        raise EngineError("review engine-output path is not a real directory")
-    if engine_output.is_dir():
-        shutil.rmtree(engine_output)
-    engine_output.mkdir()
-    if engine == "codex":
-        schema_path = engine_output / "schema.json"
-        output_path = engine_output / "message.txt"
-        _write_json(schema_path, schema)
-        events, broker_summary = _run_brokered_codex(
-            prompt_with_schema(prompt, schema) if in_prompt else prompt,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            cwd=cwd,
-            engine_output=engine_output,
-            schema_name=None if in_prompt else schema_path.name,
-            output_name=output_path.name,
-            libraries=libraries,
-            prompt_cache_key=prompt_cache_key,
-            cache_breakpoints=cache_breakpoints,
-        )
-        (raw_path.parent / f"{raw_path.stem}.events.jsonl").write_text(
-            events, encoding="utf-8"
-        )
-        usage = usage_accounting.codex_usage(events)
-        # Alongside the engine's own turn aggregate, never instead of it: the
-        # durable spend evidence stays what Codex reported, and this records
-        # what the boundary in front of it saw, including anything it refused.
-        usage["broker"] = broker_summary
-        if output_path.is_symlink() or not output_path.is_file():
-            raise EngineError("Codex did not create a regular final-message file")
-        text = output_path.read_text(encoding="utf-8")
-    elif engine == "claude":
-        argv = claude_arguments(schema=schema, model=model, allow_network=allow_network)
-        text = _run(
-            isolated_command(
-                "claude", argv, cwd=cwd, output_dir=engine_output, libraries=libraries
-            ),
-            input_text=prompt,
-            timeout=7200,
-        ).stdout
-    elif engine == "command":
-        text = _run(
-            isolated_command(
-                "command",
-                custom_arguments(command or ""),
-                cwd=cwd,
-                output_dir=engine_output,
-                libraries=libraries,
-            ),
-            input_text=prompt,
-            timeout=7200,
-        ).stdout
-    else:
-        # Keep this defensive branch aligned with validate_config if another
-        # engine is ever admitted there without an implementation here.
-        raise EngineError(f"unsupported engine: {engine}")
-    if raw_path.is_symlink():
-        raise EngineError("review raw-output path became symbolic")
-    raw_path.write_text(text, encoding="utf-8")
-    result = parse_json(text)
+    request = prompt_with_schema(prompt, schema) if in_prompt else prompt
+    attempt = {
+        "engine": engine,
+        "command": command,
+        "model": model,
+        "cwd": cwd,
+        "schema": schema,
+        "raw_path": raw_path,
+        "in_prompt": in_prompt,
+        "reasoning_effort": reasoning_effort,
+        "allow_network": allow_network,
+        "libraries": libraries,
+        "prompt_cache_key": prompt_cache_key,
+        "cache_breakpoints": cache_breakpoints,
+        "evidence": evidence,
+    }
+    text, usage = _attempt(request, **attempt)
+    _save_raw(raw_path, text)
+    try:
+        result = parse_json(text)
+    except NotJsonObjectError:
+        _set_aside_rejected_attempt(raw_path, text)
+        first_usage = usage
+        evidence.retried = True
+        retry_text, usage = _attempt(retry_prompt(request, text), **attempt)
+        _save_raw(raw_path, retry_text)
+        try:
+            result = parse_json(retry_text)
+        except NotJsonObjectError:
+            refusal = looks_like_refusal(retry_text) or looks_like_refusal(text)
+            raise NotJsonObjectError(
+                "review engine did not return a JSON object"
+                + (", and its answer reads as a refusal" if refusal else ""),
+                refusal=refusal,
+            ) from None
+        usage = {**usage, "rejected_attempts": [first_usage]}
     if in_prompt:
         result = with_unowned_scores(result, schema)
     try:
@@ -1218,8 +1570,17 @@ def execute(
     prompt_cache_key: str | None = None,
     schema_in_prompt: bool = False,
     cache_breakpoints: Sequence[int] = (),
+    step: str | None = None,
+    raw_location: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run one engine pass, exposing expected operational failures as EngineError."""
+    """Run one engine pass, exposing every expected failure as a `PassFailure`.
+
+    `step` names the pass in a failure (by default `raw_path`'s stem), and
+    `raw_location` says where an operator finds the raw output, as a phrase
+    such as "in artifact X at Y" (by default "at `raw_path`"). Whatever output
+    the engine produced is in `raw_path` before the failure is raised.
+    """
+    evidence = PassEvidence()
     try:
         return _execute(
             prompt,
@@ -1229,6 +1590,7 @@ def execute(
             cwd=cwd,
             schema=schema,
             raw_path=raw_path,
+            evidence=evidence,
             reasoning_effort=reasoning_effort,
             allow_network=allow_network,
             libraries=libraries,
@@ -1236,5 +1598,33 @@ def execute(
             schema_in_prompt=schema_in_prompt,
             cache_breakpoints=cache_breakpoints,
         )
-    except (OSError, UnicodeError) as error:
-        raise EngineError(f"review engine I/O failed: {error}") from error
+    except (EngineError, OSError, UnicodeError) as error:
+        if isinstance(error, EngineError):
+            reason = error.summary if isinstance(error, EngineProcessError) else str(error)
+            detail = error.detail if isinstance(error, EngineProcessError) else None
+        else:
+            reason, detail = f"review engine I/O failed: {error}", None
+        saved = evidence.output is not None and _keep_failed_output(raw_path, evidence.output)
+        raise PassFailure(
+            reason,
+            step=step or raw_path.stem,
+            engine=f"{engine}:{model}" if model else engine,
+            error_class=getattr(error, "error_class", ENGINE_FAULT),
+            exit_status=evidence.exit_status,
+            output=evidence.output,
+            raw_location=(raw_location or f"at {raw_path}") if saved else None,
+            detail=detail,
+            retried=evidence.retried,
+        ) from error
+
+
+def _keep_failed_output(raw_path: Path, output: str) -> bool:
+    """Write a failed pass's output to `raw_path`, unless that path is unsafe."""
+    try:
+        if raw_path.is_symlink() or (raw_path.exists() and not raw_path.is_file()):
+            return False
+        raw_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_path.write_text(output, encoding="utf-8", errors="replace")
+        return True
+    except OSError:
+        return False
