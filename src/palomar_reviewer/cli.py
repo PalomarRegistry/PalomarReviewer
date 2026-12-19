@@ -38,6 +38,7 @@ from . import engine as engine_execution
 from . import mechanical as mechanical_evidence
 from . import operator_alerts as operator_notifications
 from . import registration as registration_authority
+from . import requested_changes as blocking_requests
 from . import resume as review_resume
 from . import usage as usage_accounting
 from .errors import (
@@ -1072,6 +1073,50 @@ def without_non_blocking_failure(
             {"evidence": "CONTRIBUTING.md section 7", "message": NON_BLOCKING_FAILURE_NOTE},
         ],
     }
+
+
+def with_blocking_requested_changes(
+    synthesis: dict[str, Any], *, passes: list[dict[str, Any]], rubric: dict[str, Any]
+) -> dict[str, Any]:
+    """`synthesis` with only the requested changes a failed check backs.
+
+    Synthesis often turns a warning finding, including one
+    `without_non_blocking_failure` downgraded, into a requested change, which
+    tells the submitter that a non-blocking remark is mandatory.
+    `blocking_requests.error_backed_requests` drops such a request; the finding
+    stays in `warnings`. The outcome is never changed here:
+
+    - With no error finding, no check failed and nothing is blocking, so the
+      list becomes empty. A revision outcome is then refused rather than
+      turned into an acceptance, which is the outcome policy would give.
+    - A revision outcome keeps its list as it was if the rule would empty it,
+      because a revision needs a requested change.
+    - A rejection may end with no requested change, as policy allows.
+    """
+    version = rubric.get("schema_version")
+    if not isinstance(version, int) or version < CURRENT_RUBRIC_VERSION:
+        return synthesis
+    findings = [item for result in passes for item in result["findings"]]
+    requested = synthesis.get("requested_changes")
+    if not isinstance(requested, list):
+        return synthesis
+    if not any(item["severity"] == "error" for item in findings):
+        if synthesis.get("outcome") == "revision_required":
+            raise ReviewerError(
+                "a revision outcome requires a failed check: no check carries an error finding"
+            )
+        kept: list[str] = []
+    else:
+        kept = blocking_requests.error_backed_requests(requested, findings)
+        if not kept and synthesis.get("outcome") == "revision_required":
+            kept = requested
+    if len(kept) < len(requested):
+        print(
+            f"Dropped {len(requested) - len(kept)} of {len(requested)} requested changes "
+            "that only a warning finding backs.",
+            file=sys.stderr,
+        )
+    return {**synthesis, "requested_changes": kept}
 
 
 def validate_declaration_coverage(
@@ -7600,6 +7645,7 @@ def run_review(args: argparse.Namespace) -> int:
     )
     write_json(work / "spend.json", accounting)
     print(usage_accounting.spend_summary(accounting), file=sys.stderr)
+    synthesis = with_blocking_requested_changes(synthesis, passes=passes, rubric=rubric)
     validate_synthesis_policy(
         synthesis,
         passes=passes,
