@@ -66,6 +66,9 @@ ARCHIVE_RULESET_NAME = "Palomar immutable preservation tags"
 ARCHIVE_TAG_PATTERN = "refs/tags/palomar/**/*"
 ARCHIVE_READY_ATTEMPTS = 60
 ARCHIVE_RETRY_SECONDS = 5
+# The one branch an archive repository carries, so that its front page shows a
+# registered commit. The preservation tags remain the permanent record.
+ARCHIVE_BRANCH = "palomar"
 RENDER_WORKFLOW = "render-challenge.yml"
 VERIFY_WORKFLOW = "submission.yml"
 # A registration waits for the database's own checks inside the pass that made
@@ -2166,6 +2169,157 @@ def preserve_sources(
     if not dry_run:
         publish_preservation(plan)
     return plan["preservation"]
+
+
+def archive_branch_targets(record: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """The commit each of a record's archive repositories shows on its branch.
+
+    Keyed by archive repository. Where one archive repository preserves more
+    than one of the record's commits, the submitted source wins, then the
+    separately recorded substantive formalization, then the first in order.
+    Each target names the record's own preservation tag for that commit (for a
+    correction, the tag of the version it corrects), which is what makes it
+    safe to show: the branch never points anywhere a tag in the same
+    repository does not.
+    """
+    preservation = record.get("preservation")
+    rows = preservation.get("repositories") if isinstance(preservation, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    source = str((record.get("source") or {}).get("repository") or "").casefold()
+    substantive = (record.get("provenance") or {}).get("substantive_formalization")
+    substantive_repository = (
+        str(substantive.get("repository") or "").casefold() if isinstance(substantive, dict) else ""
+    )
+    version = record.get("version")
+    # A registry correction keeps the tags of the version it corrects.
+    identifier = re.escape(str(record.get("id")))
+    tag = re.compile(rf"refs/tags/palomar/{identifier}-v([1-9][0-9]*)/([0-9a-f]{{40}})")
+
+    def rank(row: dict[str, Any]) -> tuple[int, str, str]:
+        repository = str(row["source_repository"]).casefold()
+        first = 0 if repository == source else 1 if repository == substantive_repository else 2
+        return (first, repository, str(row["commit"]))
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        repository, commit, ref = row.get("fork_repository"), row.get("commit"), row.get("ref")
+        if (
+            not isinstance(repository, str)
+            or not re.fullmatch(rf"{ARCHIVE_OWNER}/[A-Za-z0-9_.-]+", repository)
+            or not isinstance(commit, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or not isinstance(ref, str)
+            or not (match := tag.fullmatch(ref))
+            or match.group(2) != commit
+            or not isinstance(version, int)
+            or int(match.group(1)) > version
+            or not isinstance(row.get("source_repository"), str)
+        ):
+            raise ReviewerError(f"{record.get('id')} v{record.get('version')} has a malformed "
+                                "preservation row")
+        groups.setdefault(repository, []).append(row)
+    targets = {}
+    for repository, items in groups.items():
+        chosen = min(items, key=rank)
+        targets[repository] = {"commit": chosen["commit"], "ref": chosen["ref"]}
+    return targets
+
+
+def _api_get(
+    api: Callable[..., subprocess.CompletedProcess[str]], endpoint: str, context: str
+) -> dict[str, Any] | None:
+    response = api(endpoint, check=False)
+    if response.returncode == 0:
+        return _json_response(response, context)
+    detail = f"{response.stderr}\n{response.stdout}"
+    if "HTTP 404" in detail or "404 Not Found" in detail:
+        return None
+    raise ReviewerError(f"GitHub API failed while {context}: {detail.strip()[-1000:]}")
+
+
+def point_archive_branch(
+    api: Callable[..., subprocess.CompletedProcess[str]],
+    repository: str,
+    commit: str,
+    ref: str,
+) -> str:
+    """Point one archive repository's branch at a commit under its own tag.
+
+    The commit is read from the archive repository's preservation tag before
+    the branch is touched, and nothing is fetched or pushed: the branch can
+    only ever name a commit the archive already holds under a palomar tag. In a
+    repository with no branch yet, GitHub makes the first branch created the
+    default, so no administrator call is needed there.
+
+    Returns "created", "moved" or "unchanged".
+    """
+    if not ref.startswith("refs/tags/palomar/") or not ref.endswith(f"/{commit}"):
+        raise ReviewerError(f"{ref} is not a preservation tag for {commit}")
+    tag = _api_get(api, _archive_ref_endpoint(repository, ref), f"reading {repository}:{ref}")
+    if (
+        tag is None
+        or (tag.get("object") or {}).get("type") != "commit"
+        or (tag.get("object") or {}).get("sha") != commit
+    ):
+        raise ReviewerError(
+            f"{repository} does not hold {commit} under {ref}; leaving its branch alone"
+        )
+    branch = f"refs/heads/{ARCHIVE_BRANCH}"
+    endpoint = _archive_ref_endpoint(repository, branch)
+    current = _api_get(api, endpoint, f"reading {repository}:{branch}")
+    current_sha = (current or {}).get("object", {}).get("sha") if current else None
+    if current_sha == commit:
+        return "unchanged"
+    if current is None:
+        api(f"repos/{repository}/git/refs", method="POST", body={"ref": branch, "sha": commit})
+        outcome = "created"
+    else:
+        # A later registration may pin an older commit of a shared dependency,
+        # so the branch follows the newest registration rather than history.
+        api(endpoint, method="PATCH", body={"sha": commit, "force": True})
+        outcome = "moved"
+    verified = _api_get(api, endpoint, f"verifying {repository}:{branch}")
+    if (verified or {}).get("object", {}).get("sha") != commit:
+        raise ReviewerError(f"{repository}:{branch} did not read back as {commit}")
+    return outcome
+
+
+def advance_archive_branches(record: dict[str, Any]) -> None:
+    """Move each archive branch to a newly registered record's commits.
+
+    A convenience only, so it never fails a finalization: a repository it
+    could not update keeps its previous registered commit and is reported.
+    The archive account holds only the organization's Write role here, so it
+    cannot change a default branch; a repository whose default is something
+    else is reported for an organization owner's backfill run.
+    """
+    if not os.environ.get("PALOMAR_ARCHIVE_TOKEN", "").strip():
+        print(f"::warning::{record.get('id')}: no archive credential, so the archive "
+              f"{ARCHIVE_BRANCH} branches were not moved")
+        return
+    try:
+        targets = archive_branch_targets(record)
+    except ReviewerError as error:
+        print(f"::warning::{error}")
+        return
+    for repository, target in sorted(targets.items()):
+        try:
+            outcome = point_archive_branch(
+                archive_api, repository, target["commit"], target["ref"]
+            )
+            metadata = _api_get(archive_api, f"repos/{repository}", f"reading {repository}")
+            default = (metadata or {}).get("default_branch")
+            print(f"{repository}: {ARCHIVE_BRANCH} branch {outcome} at {target['commit'][:12]}")
+            if default != ARCHIVE_BRANCH:
+                print(f"::warning::{repository}: default branch is {default!r}, not "
+                      f"{ARCHIVE_BRANCH!r}; tools/archive_branches.py run by an organization "
+                      "owner sets it")
+        except Exception as error:
+            print(f"::warning::{repository}: could not move the {ARCHIVE_BRANCH} branch: "
+                  f"{str(error)[-500:]}")
 
 
 def render_bundle_manifest(bundle: Path) -> tuple[list[dict[str, Any]], str]:
@@ -9615,6 +9769,7 @@ def finalize(args: argparse.Namespace) -> int:
     )
     _release_registration_lock(updated, identity)
     print("Recorded the registration against the private submission record.")
+    advance_archive_branches(record)
     return 0
 
 
