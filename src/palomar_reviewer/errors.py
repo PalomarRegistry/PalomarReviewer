@@ -89,3 +89,33 @@ class SubmitterRenderabilityError(DeterministicRegistrationError):
         self.diagnostics = diagnostics
         self.run_id = run_id
         self.run_url = run_url
+
+
+class ReviewCheckError(ReviewerError):
+    """A pass result one of the reviewer's own checks refused.
+
+    `reason` quotes nothing from the result, so it may go wherever the pass
+    name may. `detail` may name declarations, codes or other text the model or
+    the submission supplied.
+    """
+
+    def __init__(self, reason: str, detail: str | None = None) -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+        self.detail = detail
+
+
+class ReviewPassError(ReviewerError):
+    """A failed review pass.
+
+    `str()` is the whole account, which may quote the start of the pass's
+    output. `summary` quotes nothing from the model or the submission: the
+    failure class, the pass, the engine, its exit status, the output's length
+    and where the raw output is kept.
+    """
+
+    def __init__(self, message: str, *, summary: str, error_class: str, step: str) -> None:
+        super().__init__(message)
+        self.summary = summary
+        self.error_class = error_class
+        self.step = step
