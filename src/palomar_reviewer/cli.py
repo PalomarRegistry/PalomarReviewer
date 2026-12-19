@@ -2630,25 +2630,12 @@ def request_render(
         if observed.get("conclusion") == "success":
             watched = subprocess.CompletedProcess(watched.args, 0, watched.stdout, watched.stderr)
     if watched.returncode:
-        failure_report = render_failure_report(
+        failure_report, fetch_error = fetch_render_failure_report(
             work, run_id, request_id, repository=origin.repository
         )
-        reported_errors = failure_report.get("errors") if failure_report is not None else None
-        problems = reported_errors if isinstance(reported_errors, list) else []
-        if problems:
-            message = (
-                "Challenge rendering failed, and will fail the same way until it is fixed: "
-                + "; ".join(str(problem) for problem in problems)
-                + f" ({run_data['url']})"
-            )
-            deterministic = True
-        else:
-            message = (
-                "Challenge rendering did not complete, and no report says why, so this may be "
-                "transient; the review outcome is unchanged and registration may be retried: "
-                f"{run_data['url']}"
-            )
-            deterministic = False
+        message, deterministic = render_failure_message(
+            failure_report, fetch_error, str(run_data["url"])
+        )
         if failure_report is not None:
             raw_diagnostics = failure_report.get("diagnostics")
             try:
@@ -2700,7 +2687,11 @@ def request_render(
                     deterministic = not any(item["retryable"] for item in diagnostics)
         error_type = DeterministicRegistrationError if deterministic else ReviewerError
         error = error_type(message)
-        error.render_request_finished = True
+        # A report that could not be fetched leaves the saved request in place,
+        # so the next pass fetches it again from the same finished run instead
+        # of spending a renderability attempt on a fresh render. Those passes
+        # are bounded by RENDER_RESUME_FAILURE_LIMIT.
+        error.render_request_finished = fetch_error is None
         raise error
     download = work / "render-download"
     if download.exists():
@@ -6081,26 +6072,87 @@ def push_registration_branch(database: Path, branch: str) -> None:
     run([*remote, f"HEAD:refs/heads/{branch}"], cwd=database, env=git_env)
 
 
+# Waits between attempts to download a failed render's report. A report can
+# take a moment to become visible after its run completes, and a download can
+# meet a rate limit or a network failure.
+RENDER_REPORT_DOWNLOAD_DELAYS = (10, 30)
+
+
+def fetch_render_failure_report(
+    work: Path, run_id: str, request_id: str,
+    *, repository: str = mechanical_evidence.SUBMISSION_REPO,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Download the trusted renderer's bounded failure report, if it has one.
+
+    Returns the report (None when there is none, or it is unreadable) and,
+    when the download itself kept failing, why. GitHub saying that the run
+    has no such artifact means the render uploaded no report; any other
+    failure means a report may exist but could not be fetched.
+    """
+    report = work / "render-failure"
+    detail = ""
+    for delay in (*RENDER_REPORT_DOWNLOAD_DELAYS, None):
+        if report.exists():
+            shutil.rmtree(report)
+        report.mkdir(parents=True)
+        try:
+            gh([
+                "run", "download", run_id,
+                "--repo", repository,
+                "--name", f"challenge-render-{request_id}", "--dir", str(report),
+            ])
+        except Exception as error:  # noqa: BLE001 - the diagnosis must not replace the failure
+            detail = str(error)[-1500:] or type(error).__name__
+            if delay is not None:
+                time.sleep(delay)
+            continue
+        try:
+            found = next(report.rglob("report.json"), None)
+            value = json.loads(found.read_text()) if found else None
+        except (OSError, ValueError):
+            return None, None
+        return (value if isinstance(value, dict) else None), None
+    if artifact_gone(detail):
+        return None, None
+    print(
+        f"::warning::could not download the render failure report of run {run_id}: {detail}",
+        file=sys.stderr,
+    )
+    return None, detail
+
+
 def render_failure_report(
     work: Path, run_id: str, request_id: str,
     *, repository: str = mechanical_evidence.SUBMISSION_REPO,
 ) -> dict[str, Any] | None:
     """Download the trusted renderer's bounded failure report, if it has one."""
-    report = work / "render-failure"
-    if report.exists():
-        shutil.rmtree(report)
-    report.mkdir(parents=True)
-    try:
-        gh([
-            "run", "download", run_id,
-            "--repo", repository,
-            "--name", f"challenge-render-{request_id}", "--dir", str(report),
-        ])
-        found = next(report.rglob("report.json"), None)
-        value = json.loads(found.read_text()) if found else None
-        return value if isinstance(value, dict) else None
-    except Exception:  # noqa: BLE001 - the diagnosis must not replace the failure
-        return None
+    return fetch_render_failure_report(work, run_id, request_id, repository=repository)[0]
+
+
+def render_failure_message(
+    report: dict[str, Any] | None, fetch_error: str | None, url: str
+) -> tuple[str, bool]:
+    """Say what a failed render failed at, and whether retrying could help."""
+    reported_errors = report.get("errors") if report is not None else None
+    problems = reported_errors if isinstance(reported_errors, list) else []
+    if problems:
+        return (
+            "Challenge rendering failed, and will fail the same way until it is fixed: "
+            + "; ".join(str(problem) for problem in problems)
+            + f" ({url})",
+            True,
+        )
+    if fetch_error is not None:
+        return (
+            "Challenge rendering did not complete, and its report could not be fetched; "
+            f"Palomar will fetch it again, and the review outcome is unchanged: {url}",
+            False,
+        )
+    return (
+        "Challenge rendering did not complete, and no report says why, so this may be "
+        f"transient; the review outcome is unchanged and registration may be retried: {url}",
+        False,
+    )
 
 
 def render_failure_details(
@@ -6112,23 +6164,11 @@ def render_failure_details(
     work. The first real registration failed on a TypeError in the renderer,
     which was reported that way and would have failed identically forever. The
     run uploads its report whatever the outcome, and a report carrying errors
-    is this pipeline's own fault, not a passing condition.
+    is this pipeline's own fault, not a passing condition. A report that could
+    not be downloaded is not the same as no report.
     """
-    report = render_failure_report(work, run_id, request_id)
-    reported_errors = report.get("errors") if report is not None else None
-    problems = reported_errors if isinstance(reported_errors, list) else []
-    if problems:
-        return (
-            "Challenge rendering failed, and will fail the same way until it is fixed: "
-            + "; ".join(str(problem) for problem in problems)
-            + f" ({url})",
-            True,
-        )
-    return (
-        "Challenge rendering did not complete, and no report says why, so this may be "
-        f"transient; the review outcome is unchanged and registration may be retried: {url}",
-        False,
-    )
+    report, fetch_error = fetch_render_failure_report(work, run_id, request_id)
+    return render_failure_message(report, fetch_error, url)
 
 
 def render_failure(work: Path, run_id: str, request_id: str, url: str) -> str:

@@ -5341,6 +5341,46 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                                    save_pending_render=mock.Mock(), wait_seconds=0)
                 self.assertEqual(github.call_count, 1)
 
+    def test_a_failed_render_whose_report_cannot_be_fetched_keeps_its_request(self):
+        """Only a fetched report, or GitHub saying there is none, finishes the
+        saved request; a download that keeps failing is fetched again from the
+        same run by a later pass, without spending a renderability attempt."""
+        mechanical = self.nested_mechanical_fixture()
+        run_url = "https://github.com/PalomarRegistry/PalomarSubmission/actions/runs/123"
+        pending = self.pending_render_fixture(mechanical, run={
+            "id": 123, "url": run_url, "head_sha": "b" * 40,
+        })
+        metadata = {
+            "id": 123, "html_url": run_url, "head_sha": "b" * 40,
+            "display_title": f"Render {mechanical['source']['repository']}@"
+                             f"{mechanical['source']['commit']} [{'a' * 32}]",
+            "path": ".github/workflows/render-challenge.yml", "event": "workflow_dispatch",
+            "status": "completed", "conclusion": "failure",
+        }
+        cases = {
+            "HTTP 502: Bad Gateway": (False, "its report could not be fetched"),
+            "no artifact matches any of the names or patterns provided": (
+                True, "no report says why",
+            ),
+        }
+        for detail, (finished, wording) in cases.items():
+            with self.subTest(detail=detail), tempfile.TemporaryDirectory() as directory:
+                def github(arguments, detail=detail):
+                    if arguments[0] == "api":
+                        return json.dumps(metadata)
+                    raise ReviewerError(f"gh run download failed (1): {detail}")
+
+                with (mock.patch.object(cli, "gh", side_effect=github),
+                      mock.patch.object(cli.time, "sleep"),
+                      mock.patch.object(cli, "run") as watch):
+                    with self.assertRaises(ReviewerError) as raised:
+                        request_render(Path(directory), mechanical, pending_render=pending,
+                                       save_pending_render=mock.Mock(), wait_seconds=0)
+                watch.assert_not_called()
+                self.assertNotIsInstance(raised.exception, cli.DeterministicRegistrationError)
+                self.assertEqual(raised.exception.render_request_finished, finished)
+                self.assertIn(wording, str(raised.exception))
+
     def test_render_discovery_recovers_a_lost_dispatch_acknowledgement(self):
         mechanical = self.nested_mechanical_fixture()
         pending = self.pending_render_fixture(mechanical)
@@ -11761,9 +11801,81 @@ class RenderFailureTests(unittest.TestCase):
 
     def test_a_failure_to_diagnose_does_not_replace_the_failure(self):
         with tempfile.TemporaryDirectory() as directory:
-            with mock.patch.object(cli, "gh", side_effect=ReviewerError("artifact expired")):
-                message = cli.render_failure(Path(directory), "101", "abc", "https://example.test/run")
-        self.assertIn("may be retried", message)
+            with (
+                mock.patch.object(cli, "gh", side_effect=ReviewerError("network unreachable")),
+                mock.patch.object(cli.time, "sleep"),
+            ):
+                message, deterministic = cli.render_failure_details(
+                    Path(directory), "101", "abc", "https://example.test/run"
+                )
+        self.assertFalse(deterministic)
+        self.assertIn("https://example.test/run", message)
+
+    def test_a_report_that_appears_late_is_still_read(self):
+        """A report not yet visible when the run completed was read as no
+        report, and a deterministic failure spent attempts as if transient."""
+        with tempfile.TemporaryDirectory() as directory:
+            attempts = []
+
+            def download(command):
+                attempts.append(command)
+                if len(attempts) == 1:
+                    raise ReviewerError(
+                        "gh run download failed (1): no artifact matches any of the names"
+                    )
+                self.report(Path(command[command.index("--dir") + 1]), ["kernel error"])
+                return ""
+
+            with (
+                mock.patch.object(cli, "gh", side_effect=download),
+                mock.patch.object(cli.time, "sleep") as slept,
+            ):
+                message, deterministic = cli.render_failure_details(
+                    Path(directory), "101", "abc", "https://example.test/run"
+                )
+        self.assertEqual(len(attempts), 2)
+        slept.assert_called_once_with(cli.RENDER_REPORT_DOWNLOAD_DELAYS[0])
+        self.assertTrue(deterministic)
+        self.assertIn("kernel error", message)
+
+    def test_a_report_that_cannot_be_fetched_is_not_called_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                mock.patch.object(
+                    cli, "gh", side_effect=ReviewerError(
+                        "gh run download failed (1): HTTP 403: API rate limit exceeded"
+                    ),
+                ) as downloaded,
+                mock.patch.object(cli.time, "sleep") as slept,
+            ):
+                message, deterministic = cli.render_failure_details(
+                    Path(directory), "101", "abc", "https://example.test/run"
+                )
+        self.assertEqual(downloaded.call_count, len(cli.RENDER_REPORT_DOWNLOAD_DELAYS) + 1)
+        self.assertEqual(
+            [call.args[0] for call in slept.call_args_list], list(cli.RENDER_REPORT_DOWNLOAD_DELAYS)
+        )
+        self.assertFalse(deterministic)
+        self.assertIn("its report could not be fetched", message)
+        self.assertNotIn("no report says why", message)
+
+    def test_a_run_without_a_report_still_says_none_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                mock.patch.object(
+                    cli, "gh",
+                    side_effect=ReviewerError(
+                        "gh run download failed (1): no artifact matches any of the names"
+                    ),
+                ) as downloaded,
+                mock.patch.object(cli.time, "sleep"),
+            ):
+                message, deterministic = cli.render_failure_details(
+                    Path(directory), "101", "abc", "https://example.test/run"
+                )
+        self.assertEqual(downloaded.call_count, len(cli.RENDER_REPORT_DOWNLOAD_DELAYS) + 1)
+        self.assertFalse(deterministic)
+        self.assertIn("no report says why", message)
 
 
 class ArchivedReviewTests(unittest.TestCase):
