@@ -1,3 +1,4 @@
+import argparse
 import ast
 import atexit
 import base64
@@ -7224,7 +7225,7 @@ class PreservedMechanicalReportTests(unittest.TestCase):
             **overrides,
         }
 
-    def packet(self, **files):
+    def packet(self, artifact="review-packets-555", **files):
         contents = {
             "review-sha256": "c" * 64 + "\n",
             "mechanical-report-url": self.RUN_URL + "\n",
@@ -7233,7 +7234,9 @@ class PreservedMechanicalReportTests(unittest.TestCase):
         }
 
         def download(args, **_kwargs):
-            packet = Path(args[args.index("--dir") + 1]) / "a1b2c3d4e5f6"
+            names = [args[i + 1] for i, arg in enumerate(args) if arg == "--name"]
+            self.assertIn(artifact, names)
+            packet = Path(args[args.index("--dir") + 1]) / artifact / "a1b2c3d4e5f6"
             packet.mkdir(parents=True)
             (packet / "mechanical-report.json").write_bytes(self.REPORT)
             for name, text in contents.items():
@@ -7265,6 +7268,24 @@ class PreservedMechanicalReportTests(unittest.TestCase):
         self.assertEqual(recovered, self.REPORT)
         self.assertIn("branch=main", calls[0][1])
         self.assertIn("created=2026-09-20T02:11:40Z..2026-09-21T02:11:40Z", calls[0][1])
+
+    def test_the_copy_a_review_shard_kept_is_found_under_its_shard_name(self):
+        recovered, _ = self.recover(
+            self.state(), [self.review_run()], self.packet(artifact="review-packets-555-shard-2"),
+        )
+        self.assertEqual(recovered, self.REPORT)
+
+    def test_a_shard_names_the_artifact_its_job_uploads(self):
+        environment = {"GITHUB_RUN_ID": "555",
+                       "GITHUB_WORKFLOW_REF": "PalomarRegistry/S/.github/workflows/reviewer.yml@x"}
+        with mock.patch.dict(os.environ, {**environment,
+                                          cli.REVIEW_PACKETS_ARTIFACT_ENV: "review-packets-555-shard-2"}):
+            self.assertEqual(cli.review_packets_artifact(), "review-packets-555-shard-2")
+        for named in ("", "review-packets-554-shard-2", "something-else"):
+            with self.subTest(named=named), mock.patch.dict(
+                os.environ, {**environment, cli.REVIEW_PACKETS_ARTIFACT_ENV: named}
+            ):
+                self.assertEqual(cli.review_packets_artifact(), "review-packets-555")
 
     def test_a_copy_whose_bytes_do_not_match_the_recorded_digest_is_refused(self):
         recovered, _ = self.recover(
@@ -8805,7 +8826,7 @@ class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
             self.assertEqual(cli.auto(self.opts(self_dispatch=True)), 1)
         registered.assert_called_once()
         self.assertTrue(recorded.call_args.kwargs["deterministic"])
-        again.assert_called_once_with(0, 5)
+        again.assert_called_once_with(0, 5, shard=None)
 
     def test_a_submitter_renderability_failure_stops_before_review_retry(self):
         row = self.row("aaaaaaaaaaaa", status="awaiting-review")
@@ -9258,7 +9279,7 @@ class SelfDispatchTests(ScansThroughSubmissionState, unittest.TestCase):
             mock.patch.object(cli, "request_another_pass") as again,
         ):
             cli.auto(self.opts(max_reviews=2))
-        again.assert_called_once_with(0, 2)
+        again.assert_called_once_with(0, 2, shard=None)
 
     def test_a_pass_that_advanced_nothing_does_not_ask_for_another(self):
         """Asking again would retry the same two at once and spend their whole
@@ -9378,6 +9399,157 @@ class SelfDispatchTests(ScansThroughSubmissionState, unittest.TestCase):
         self.assertIn("max_reviews=3", command)
         self.assertEqual(keywords["env"]["GH_TOKEN"], "job-token",
                          "the reviewer credential must not be the one that dispatches")
+
+    def test_a_shard_asks_for_its_own_next_pass(self):
+        commands = []
+        with (
+            mock.patch.dict(os.environ, {"PALOMAR_SELF_DISPATCH_TOKEN": "job-token"}),
+            mock.patch.object(
+                cli, "run",
+                side_effect=lambda cmd, **kw: commands.append(cmd)
+                or SimpleNamespace(returncode=0, stdout="", stderr=""),
+            ),
+        ):
+            self.assertTrue(cli.request_another_pass(0, 3, shard=(2, 2)))
+            self.assertTrue(cli.request_another_pass(0, 3))
+        self.assertIn("shard=2/2", commands[0])
+        self.assertFalse([field for field in commands[1] if field.startswith("shard=")],
+                         "an unsharded pass must not name a shard")
+
+    def test_the_shard_argument_is_k_of_n(self):
+        self.assertEqual(cli.parse_review_shard("1/2"), (1, 2))
+        self.assertEqual(cli.parse_review_shard("2/2"), (2, 2))
+        self.assertEqual(cli.parse_review_shard("1/1"), (1, 1))
+        for text in ("0/2", "3/2", "1/0", "2", "1/2/3", "-1/2", "a/b", "01/2",
+                     f"1/{cli.MAX_REVIEW_SHARDS + 1}"):
+            with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
+                cli.parse_review_shard(text)
+        parsed = cli.build_parser().parse_args(["auto", "--lane", "review", "--shard", "2/3"])
+        self.assertEqual(parsed.shard, (2, 3))
+        self.assertIsNone(cli.build_parser().parse_args(["auto"]).shard)
+
+    def test_every_id_is_in_exactly_one_stable_shard(self):
+        ids = [f"{index:012x}" for index in range(400)]
+        for count in range(1, cli.MAX_REVIEW_SHARDS + 1):
+            shards = [cli.review_shard_of(ident, count) for ident in ids]
+            self.assertTrue(all(1 <= shard <= count for shard in shards))
+            self.assertEqual(set(shards), set(range(1, count + 1)),
+                             "every shard gets some of 400 ids")
+        # Pinned values: changing the hash would move records between jobs
+        # that may be running at the same moment.
+        self.assertEqual(cli.review_shard_of("aaaaaaaaaaaa", 2),
+                         int.from_bytes(hashlib.sha256(b"aaaaaaaaaaaa").digest()[:8], "big") % 2 + 1)
+
+    def shard_rows(self):
+        """Queued, cooling and exhausted records, some in each of two shards."""
+        rows = []
+        for index in range(24):
+            ident = f"{index:012d}".replace("0", "q")
+            kind = index % 3
+            if kind == 0:
+                rows.append(self.row(ident, status="awaiting-review"))
+            elif kind == 1:
+                rows.append(self.row(ident, status="awaiting-review",
+                                     review_retry_after=cli.utc_after(600)))
+            else:
+                rows.append(self.row(ident, status="awaiting-review",
+                                     review_attempts=cli.REVIEW_ATTEMPT_LIMIT))
+        return rows
+
+    def run_shard(self, rows, shard, **overrides):
+        """One pass of a shard: what it began reviewing and what it abandoned."""
+        abandoned = []
+        listing, state = self.records(*rows)
+        with (
+            listing, state,
+            mock.patch.object(cli, "begin_renderability_check", side_effect=lambda r: r),
+            mock.patch.object(cli, "ensure_review_renderable"),
+            mock.patch.object(cli, "begin_review", side_effect=lambda r: r) as began,
+            mock.patch.object(cli, "record_review_duration"),
+            mock.patch.object(cli, "advance_state", side_effect=lambda st, *a, **k: st),
+            mock.patch.object(cli, "abandon_review",
+                              side_effect=lambda st, reason: abandoned.append(st["id"]) or st),
+            mock.patch.object(cli, "run_review", return_value=0),
+            mock.patch.object(cli, "discard_review_checkpoint"),
+            mock.patch.object(cli, "request_another_pass") as again,
+        ):
+            self.assertEqual(cli.auto(self.opts(
+                **{"lane": "review", "shard": shard, "max_reviews": 100, **overrides})), 0)
+        reviewed = [call.args[0]["id"] for call in began.call_args_list]
+        return reviewed, abandoned, again
+
+    def test_two_shards_partition_the_review_queue(self):
+        """Neither shard starts, settles or abandons a record of the other's,
+        and between them they cover the whole queue."""
+        rows = self.shard_rows()
+        first_reviewed, first_abandoned, _ = self.run_shard(rows, (1, 2))
+        second_reviewed, second_abandoned, _ = self.run_shard(rows, (2, 2))
+        self.assertTrue(first_reviewed and second_reviewed)
+        self.assertTrue(first_abandoned and second_abandoned)
+        self.assertFalse(set(first_reviewed) & set(second_reviewed))
+        self.assertFalse(set(first_abandoned) & set(second_abandoned))
+        for ident in first_reviewed + first_abandoned:
+            self.assertEqual(cli.review_shard_of(ident, 2), 1)
+        for ident in second_reviewed + second_abandoned:
+            self.assertEqual(cli.review_shard_of(ident, 2), 2)
+        unsharded_reviewed, unsharded_abandoned, _ = self.run_shard(rows, None)
+        self.assertEqual(sorted(first_reviewed + second_reviewed), sorted(unsharded_reviewed))
+        self.assertEqual(sorted(first_abandoned + second_abandoned), sorted(unsharded_abandoned))
+        ready = sorted(row["id"] for row in rows if row["id"] in unsharded_reviewed)
+        self.assertEqual(unsharded_reviewed, ready, "unsharded order is unchanged")
+        self.assertEqual(first_reviewed, [i for i in ready if i in first_reviewed],
+                         "a shard keeps the queue's order")
+
+    def test_a_shard_that_leaves_work_chains_its_own_shard(self):
+        rows = self.shard_rows()
+        reviewed, _, again = self.run_shard(rows, (2, 2), max_reviews=1)
+        self.assertEqual(len(reviewed), 1)
+        again.assert_called_once_with(0, 1, shard=(2, 2))
+
+    def test_a_shard_with_nothing_of_its_own_does_nothing(self):
+        rows = [row for row in self.queued(12) if cli.review_shard_of(row["id"], 2) == 1]
+        self.assertTrue(rows)
+        reviewed, abandoned, again = self.run_shard(rows, (2, 2))
+        self.assertEqual((reviewed, abandoned), ([], []))
+        again.assert_not_called()
+
+    def test_a_lost_review_timing_race_rereads_and_never_fails_the_review(self):
+        """Two shards append to the same timing file; the loser appends to
+        what the winner wrote, and a write that keeps failing is a warning."""
+        files = [{"schema_version": 1, "seconds": [300], "_blob_sha": "a"},
+                 {"schema_version": 1, "seconds": [300, 280], "_blob_sha": "b"}]
+        written = []
+
+        def put(path, value, message, blob_sha=None):
+            written.append((value["seconds"], blob_sha))
+            if blob_sha == "a":
+                raise ReviewerError("does not match (HTTP 409)")
+            return "c"
+
+        with (
+            mock.patch.object(cli, "state_json", side_effect=files),
+            mock.patch.object(cli, "put_state", side_effect=put),
+            mock.patch.object(cli.time, "sleep"),
+        ):
+            cli.record_review_duration(260)
+        self.assertEqual(written, [([300, 260], "a"), ([300, 280, 260], "b")])
+
+        with (
+            mock.patch.object(cli, "state_json", return_value={}),
+            mock.patch.object(cli, "put_state", side_effect=ReviewerError("HTTP 409")) as put,
+            mock.patch.object(cli.time, "sleep"),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            cli.record_review_duration(260)
+        self.assertEqual(put.call_count, cli.REVIEW_TIMING_WRITE_ATTEMPTS)
+        self.assertIn("could not record how long a review took", err.getvalue())
+
+    def test_only_the_review_lane_is_sharded(self):
+        """Registration is one job by design, and the all lane registers."""
+        listing, state = self.records(*self.queued(1))
+        for lane in ("all", "registration"):
+            with self.subTest(lane=lane), listing, state, self.assertRaises(ReviewerError):
+                cli.auto(self.opts(lane=lane, shard=(1, 2)))
 
     def test_a_dispatch_that_fails_does_not_fail_the_pass(self):
         with (
