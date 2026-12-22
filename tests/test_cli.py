@@ -698,11 +698,19 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             mock.patch.object(
                 cli,
                 "_archive_get",
-                return_value={"full_name": fork, "permissions": {"admin": True, "push": True}},
+                return_value={
+                    "full_name": fork,
+                    "fork": True,
+                    "permissions": {"admin": True, "push": True},
+                },
             ),
         ):
             cli._ensure_archive_ruleset(fork)
 
+        # A GitHub fork gets only the tag ruleset.
+        self.assertEqual([call for call in calls if call[1] != "GET"], [
+            (f"repos/{fork}/rulesets", "POST", desired, True),
+        ])
         creation = next(call for call in calls if call[1] == "POST")
         self.assertEqual(creation[2], desired)
         self.assertEqual(desired["target"], "tag")
@@ -729,7 +737,11 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
             mock.patch.object(
                 cli,
                 "_archive_get",
-                return_value={"full_name": fork, "permissions": {"admin": False, "push": True}},
+                return_value={
+                    "full_name": fork,
+                    "fork": True,
+                    "permissions": {"admin": False, "push": True},
+                },
             ),
         ):
             cli._ensure_archive_ruleset(fork)
@@ -753,6 +765,167 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
         ):
             with self.subTest(rules=rules):
                 self.assertFalse(cli._archive_ruleset_matches({**desired, "rules": rules}))
+
+    def plain_archive_ruleset_world(self, existing, *, admin):
+        """A plain archive repository holding ``existing`` rulesets, keyed by id."""
+        repository = "PalomarArchive/example--fixture"
+        stored = {ruleset_id: dict(value) for ruleset_id, value in existing.items()}
+        calls = []
+
+        def archive_api(endpoint, *, method="GET", body=None, check=True):
+            calls.append((endpoint, method, body))
+            if endpoint.endswith("?includes_parents=false"):
+                value = [
+                    {"id": ruleset_id, "name": item["name"]} for ruleset_id, item in stored.items()
+                ]
+            elif method == "POST":
+                ruleset_id = 100 + len(stored)
+                stored[ruleset_id] = dict(body)
+                value = {**body, "id": ruleset_id}
+            else:
+                ruleset_id = int(endpoint.rsplit("/", 1)[-1])
+                if method == "PUT":
+                    stored[ruleset_id] = dict(body)
+                value = {**stored[ruleset_id], "id": ruleset_id}
+                if not admin:
+                    value.pop("bypass_actors", None)
+            return subprocess.CompletedProcess(["gh", "api"], 0, json.dumps(value), "")
+
+        patches = (
+            mock.patch.object(cli, "archive_api", side_effect=archive_api),
+            mock.patch.object(
+                cli,
+                "_archive_get",
+                return_value={
+                    "full_name": repository,
+                    "fork": False,
+                    "permissions": {"admin": admin, "push": True},
+                },
+            ),
+        )
+        return repository, calls, stored, patches
+
+    def test_new_plain_archive_repository_gets_tag_and_branch_rulesets(self):
+        repository, calls, stored, patches = self.plain_archive_ruleset_world({}, admin=True)
+        with patches[0], patches[1]:
+            cli._ensure_archive_ruleset(repository)
+
+        writes = [call for call in calls if call[1] != "GET"]
+        self.assertEqual(writes, [
+            (f"repos/{repository}/rulesets", "POST", cli._archive_ruleset_body()),
+            (f"repos/{repository}/rulesets", "POST", cli._archive_branch_ruleset_body()),
+        ])
+        branch = cli._archive_branch_ruleset_body()
+        self.assertEqual(branch, {
+            "name": "Palomar archive: only the palomar branch",
+            "target": "branch",
+            "enforcement": "active",
+            "bypass_actors": [],
+            "conditions": {"ref_name": {"include": ["~ALL"], "exclude": ["refs/heads/palomar"]}},
+            "rules": [{"type": "creation"}, {"type": "update"}],
+        })
+
+    def test_the_branch_ruleset_leaves_the_reviewers_own_refs_alone(self):
+        branch = cli._archive_branch_ruleset_body()
+        # point_archive_branch writes only this branch, which is excluded.
+        self.assertEqual(
+            branch["conditions"]["ref_name"]["exclude"], [f"refs/heads/{cli.ARCHIVE_BRANCH}"]
+        )
+        # Preservation refs are tags, which a branch ruleset never targets.
+        self.assertEqual(branch["target"], "branch")
+        self.assertTrue(cli.ARCHIVE_TAG_PATTERN.startswith("refs/tags/"))
+        # Deleting a branch stays possible, so the only rules are these two.
+        self.assertEqual({rule["type"] for rule in branch["rules"]}, {"creation", "update"})
+
+    def test_an_existing_correct_branch_ruleset_is_left_alone(self):
+        repository, calls, _stored, patches = self.plain_archive_ruleset_world(
+            {
+                1: cli._archive_ruleset_body(),
+                2: cli._archive_branch_ruleset_body(),
+            },
+            admin=False,
+        )
+        with patches[0], patches[1], mock.patch("builtins.print") as printed:
+            cli._ensure_archive_ruleset(repository)
+        self.assertEqual([call for call in calls if call[1] != "GET"], [])
+        printed.assert_not_called()
+
+    def test_an_incorrect_branch_ruleset_is_repaired_by_an_administrator(self):
+        loosened = {**cli._archive_branch_ruleset_body(), "enforcement": "evaluate"}
+        repository, calls, stored, patches = self.plain_archive_ruleset_world(
+            {1: cli._archive_ruleset_body(), 2: loosened}, admin=True
+        )
+        with patches[0], patches[1]:
+            cli._ensure_archive_ruleset(repository)
+        self.assertEqual([call for call in calls if call[1] != "GET"], [
+            (f"repos/{repository}/rulesets/2", "PUT", cli._archive_branch_ruleset_body()),
+        ])
+        self.assertEqual(stored[2], cli._archive_branch_ruleset_body())
+
+    def test_a_demoted_account_reports_a_missing_branch_ruleset_without_refusing(self):
+        repository, calls, _stored, patches = self.plain_archive_ruleset_world(
+            {1: cli._archive_ruleset_body()}, admin=False
+        )
+        with patches[0], patches[1], mock.patch("builtins.print") as printed:
+            cli._ensure_archive_ruleset(repository)
+        self.assertEqual([call for call in calls if call[1] != "GET"], [])
+        message = printed.call_args.args[0]
+        self.assertTrue(message.startswith("::warning::"))
+        self.assertIn("no single-branch ruleset", message)
+
+    def test_a_demoted_account_still_refuses_a_missing_tag_ruleset(self):
+        repository, _calls, _stored, patches = self.plain_archive_ruleset_world(
+            {2: cli._archive_branch_ruleset_body()}, admin=False
+        )
+        with patches[0], patches[1], self.assertRaisesRegex(
+            ReviewerError, "no immutable-tag ruleset"
+        ):
+            cli._ensure_archive_ruleset(repository)
+
+    def test_duplicate_branch_rulesets_refuse(self):
+        repository, _calls, _stored, patches = self.plain_archive_ruleset_world(
+            {
+                1: cli._archive_ruleset_body(),
+                2: cli._archive_branch_ruleset_body(),
+                3: cli._archive_branch_ruleset_body(),
+            },
+            admin=True,
+        )
+        with patches[0], patches[1], self.assertRaisesRegex(
+            ReviewerError, "duplicate single-branch rulesets"
+        ):
+            cli._ensure_archive_ruleset(repository)
+
+    def test_branch_ruleset_match_accepts_only_the_rules_palomar_wrote(self):
+        desired = cli._archive_branch_ruleset_body()
+        self.assertTrue(cli._archive_branch_ruleset_matches(desired))
+        redacted = {key: value for key, value in desired.items() if key != "bypass_actors"}
+        self.assertTrue(
+            cli._archive_branch_ruleset_matches(redacted, require_visible_bypass_actors=False)
+        )
+        self.assertFalse(cli._archive_branch_ruleset_matches(redacted))
+        with_fetch = [
+            {"type": "creation"},
+            {"type": "update", "parameters": {"update_allows_fetch_and_merge": False}},
+        ]
+        self.assertTrue(cli._archive_branch_ruleset_matches({**desired, "rules": with_fetch}))
+        for changed in (
+            {"rules": [{"type": "creation"}]},
+            {"rules": [{"type": "update"}]},
+            {"rules": [
+                {"type": "creation"},
+                {"type": "update", "parameters": {"update_allows_fetch_and_merge": True}},
+            ]},
+            {"bypass_actors": [{"actor_id": 1, "actor_type": "OrganizationAdmin"}]},
+            {"conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}}},
+            {"conditions": {"ref_name": {
+                "include": ["~ALL"], "exclude": ["refs/heads/palomar", "refs/heads/main"],
+            }}},
+            {"target": "tag"},
+            {"enforcement": "disabled"},
+        ):
+            with self.subTest(changed=changed):
+                self.assertFalse(cli._archive_branch_ruleset_matches({**desired, **changed}))
 
     def test_archive_creator_drops_to_the_organization_write_role(self):
         fork = "PalomarArchive/example--fixture"

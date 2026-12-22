@@ -640,7 +640,16 @@ an ordinary organization member and store its credential as
 `PALOMAR_ARCHIVE_TOKEN`. Registration verifies the credential's identity,
 creates a repository-level ruleset on each new public archive repository that permits new
 `refs/tags/palomar/**/*` tags but prevents updating or deleting existing ones,
-and then removes the machine account's repository-admin grant so it falls back
+and, on a plain (non-fork) archive repository, a second ruleset that refuses
+creating or updating any branch except `palomar`. The `palomar` branch carries
+submitted files, `.github/dependabot.yml` included, and without that rule
+Dependabot pushes its own branches into the archive. Neither ruleset has a
+bypass actor, and neither touches the reviewer's own writes: it moves only
+`palomar` and creates only tags. Archive repositories made by earlier runs as
+GitHub forks get only the tag ruleset; they carry their source's branches by
+design and Dependabot does not run on forks. A plain repository found later
+without a correct branch ruleset, once the account can no longer repair it, is
+reported as a warning rather than refused. The reviewer then removes the machine account's repository-admin grant so it falls back
 to the organization's base Write role. Preservation refs carry submitter-authored
 trees, workflow files included, so before anything is pushed to an archive
 repository the reviewer reads that repository's own Actions setting. On the run
