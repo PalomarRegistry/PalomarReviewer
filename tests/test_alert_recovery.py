@@ -222,6 +222,20 @@ class AlertRecoveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ReviewerError, "admitted State"):
                     bind(report, {"execution": {"profile": "palomar-namespace-32x64-v1"}})
 
+    def test_the_shared_baif_profile_binds_only_to_a_routed_admission(self):
+        bind = workflow_recovery.validate_execution_binding
+        profile = "palomar-baif-shared-16x32-v1"
+        report = {"execution_profile": profile, "verification_profile": {"id": profile},
+                  "execution_attempt": "a" * 32}
+        bind(report, {"execution": {"profile": profile, "attempt": "a" * 32}})
+        with self.assertRaisesRegex(ReviewerError, "resource evidence"):
+            bind(report, {})
+        with self.assertRaisesRegex(ReviewerError, "admitted State"):
+            bind({"execution_profile": profile}, {})
+        # After a fallback to Namespace the routed run's report no longer matches.
+        with self.assertRaisesRegex(ReviewerError, "admitted State"):
+            bind(report, {"execution": {"profile": "palomar-namespace-16x32-v1", "attempt": "b" * 32}})
+
     def test_success_predating_alert_does_not_hide_a_later_failure(self):
         state = self.state()
         state["operator_alerts"]["items"][0]["queued_at"] = "2026-09-03T00:00:00Z"

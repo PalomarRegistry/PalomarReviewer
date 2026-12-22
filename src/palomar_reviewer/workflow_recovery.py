@@ -11,10 +11,17 @@ from .errors import ReviewerError
 # hand (PalomarSubmission ops/aws-runner, ops/baif-runner) and is never the
 # catalogue default.
 OPERATOR_ONLY_PROFILES = {"palomar-aws-r7i-16xlarge-v1", "palomar-baif-c8a-48xlarge-v1"}
+# The shared BAIF slots (PalomarSubmission ops/baif-runner/shared). The Submission
+# Server's trial routes a share of admissions there and records the choice as the
+# execution's profile; like an operator-only profile, it is never what an unset
+# admission resolves to.
+ROUTED_PROFILES = {"palomar-baif-shared-16x32-v1"}
 PROFILES = {
     "palomar-standard-v1", "palomar-namespace-16x32-v1", "palomar-namespace-32x64-v1",
-    *OPERATOR_ONLY_PROFILES,
+    *OPERATOR_ONLY_PROFILES, *ROUTED_PROFILES,
 }
+# What a report may name when the admission chose nothing.
+DEFAULT_RESOLVABLE_PROFILES = PROFILES - OPERATOR_ONLY_PROFILES - ROUTED_PROFILES
 SETUP_STEPS = {
     "Checkout submission pipeline",
     "Set up Python",
@@ -59,11 +66,11 @@ def validate_execution_binding(report: dict, state: dict) -> None:
         # Nothing was chosen, so the verifier resolved the catalogue default and
         # its resource evidence names it; the finalizer records the same name.
         profile = evidence.get("id")
-        if profile not in PROFILES - OPERATOR_ONLY_PROFILES or reported != profile:
+        if profile not in DEFAULT_RESOLVABLE_PROFILES or reported != profile:
             raise ReviewerError("mechanical report execution profile does not match its resource evidence")
     else:
         profile = reported
-        if profile not in PROFILES - OPERATOR_ONLY_PROFILES:
+        if profile not in DEFAULT_RESOLVABLE_PROFILES:
             raise ReviewerError("mechanical report execution profile does not match admitted State")
     if evidence is not None and evidence.get("id") != profile:
         raise ReviewerError("mechanical report resource evidence names a different execution profile")
