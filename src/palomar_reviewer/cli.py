@@ -109,6 +109,12 @@ REGISTRATION_CREDENTIAL_SECONDS = 55 * 60
 REGISTRATION_START_RESERVE_SECONDS = 12 * 60
 REGISTRATION_CREDENTIAL_MARGIN_SECONDS = 2 * 60
 AUTO_LANES = ("all", "review", "registration")
+# The review lane may run as several jobs at once, each in its own concurrency
+# group, so that reviews are not limited to one at a time. Each job is given a
+# shard `K/N` and reviews only the records whose id hashes to shard K, so no
+# two jobs ever start the same review. The hash is of the id alone, never of
+# anything a record says, so a record stays in one shard for its whole life.
+MAX_REVIEW_SHARDS = 8
 REGISTRATION_ATTEMPT_LIMIT = 3
 REGISTRATION_RETRY_BACKOFF_SECONDS = 1800
 REGISTRATION_HOLDER_RETRY_SECONDS = 5 * 60
@@ -789,18 +795,40 @@ def review_pass_error(
     )
 
 
+REVIEW_PACKETS_ARTIFACT_ENV = "PALOMAR_REVIEW_PACKETS_ARTIFACT"
+
+
+def review_packets_artifact_names(run_id: int | str) -> list[str]:
+    """Every name a State review run may have kept its review workspace under.
+
+    One job per run kept `review-packets-<run id>`. Since the review lane
+    became a matrix of shards, each shard's job keeps its own,
+    `review-packets-<run id>-shard-<K>`, because two jobs of one run cannot
+    upload under one name.
+    """
+    return [
+        f"review-packets-{run_id}",
+        *(f"review-packets-{run_id}-shard-{index}" for index in range(1, MAX_REVIEW_SHARDS + 1)),
+    ]
+
+
 def review_packets_artifact() -> str | None:
     """The artifact this workflow run uploads the review workspace as, if any.
 
-    State's `reviewer.yml` uploads it as `review-packets-<run id>` and its
-    `reviewer-canary.yml` as `reviewer-canary-<run id>`.
+    State's `reviewer.yml` uploads it under the name its job sets in
+    `PALOMAR_REVIEW_PACKETS_ARTIFACT`, one of `review_packets_artifact_names`,
+    and its `reviewer-canary.yml` as `reviewer-canary-<run id>`.
     """
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
     if not run_id.isdigit():
         return None
     workflow = os.environ.get("GITHUB_WORKFLOW_REF", "")
-    name = "reviewer-canary" if "/reviewer-canary.yml@" in workflow else "review-packets"
-    return f"{name}-{run_id}"
+    if "/reviewer-canary.yml@" in workflow:
+        return f"reviewer-canary-{run_id}"
+    named = os.environ.get(REVIEW_PACKETS_ARTIFACT_ENV, "").strip()
+    if named in review_packets_artifact_names(run_id):
+        return named
+    return f"review-packets-{run_id}"
 
 
 def raw_output_location(root: Path, raw_path: Path) -> str:
@@ -3927,11 +3955,23 @@ def preserved_mechanical_report(
         if destination.exists():
             shutil.rmtree(destination)
         destination.mkdir(parents=True)
+        # Every name the run may have used, in one download. Given more than
+        # one name, `gh` puts each artifact it finds in a directory named after
+        # it and skips the names the run does not have.
+        names = review_packets_artifact_names(run_id)
         downloaded = run([
             "gh", "run", "download", str(run_id), "--repo", STATE_REPO,
-            "--name", f"review-packets-{run_id}", "--dir", str(destination),
+            *(argument for name in names for argument in ("--name", name)),
+            "--dir", str(destination),
         ], check=False, timeout=1800)
-        packet = destination / submission_id
+        packet = next(
+            (
+                destination / name / submission_id for name in names
+                if not (destination / name).is_symlink()
+                and (destination / name / submission_id).is_dir()
+            ),
+            destination / names[0] / submission_id,
+        )
         try:
             if downloaded.returncode or packet.is_symlink() or not packet.is_dir():
                 continue
@@ -5775,6 +5815,9 @@ def record_registration_failure(
 MINIMUM_PLAUSIBLE_REVIEW_SECONDS = 20
 
 
+REVIEW_TIMING_WRITE_ATTEMPTS = 3
+
+
 def record_review_duration(seconds: float) -> None:
     """Keep what reviews cost in wall-clock, so the page can say how long.
 
@@ -5789,14 +5832,29 @@ def record_review_duration(seconds: float) -> None:
         )
         return
     path = "index/review-timing.json"
-    existing = state_json(path) or {}
-    previous = [n for n in existing.get("seconds", []) if isinstance(n, (int, float)) and n > 0]
-    put_state(
-        path,
-        {"schema_version": 1, "seconds": [*previous, round(seconds)][-20:]},
-        "Record how long a review took",
-        blob_sha=existing.get("_blob_sha"),
-    )
+    # Review jobs run side by side, one per shard, and each appends here. The
+    # write is conditional, so a job that loses the race rereads and appends to
+    # what the other wrote. The figure is only an estimate: a review that was
+    # delivered must not be reported as failed because its timing was not kept.
+    for attempt in range(REVIEW_TIMING_WRITE_ATTEMPTS):
+        try:
+            existing = state_json(path) or {}
+            previous = [
+                n for n in existing.get("seconds", []) if isinstance(n, (int, float)) and n > 0
+            ]
+            put_state(
+                path,
+                {"schema_version": 1, "seconds": [*previous, round(seconds)][-20:]},
+                "Record how long a review took",
+                blob_sha=existing.get("_blob_sha"),
+            )
+            return
+        except ReviewerError as error:
+            if attempt == REVIEW_TIMING_WRITE_ATTEMPTS - 1:
+                print(f"::warning::could not record how long a review took: {error}",
+                      file=sys.stderr)
+                return
+            time.sleep(1.0 + attempt)
 
 
 def keep_mechanical_report_copy(state: dict[str, Any], work: Path) -> str | None:
@@ -10134,19 +10192,45 @@ def finalize(args: argparse.Namespace) -> int:
     return 0
 
 
+def parse_review_shard(text: str) -> tuple[int, int]:
+    """`K/N`, the shard of the review queue one review job owns, 1 <= K <= N."""
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", text.strip())
+    if match is None:
+        raise argparse.ArgumentTypeError(f"shard {text!r} is not of the form K/N")
+    index, count = int(match.group(1)), int(match.group(2))
+    if count > MAX_REVIEW_SHARDS or index > count:
+        raise argparse.ArgumentTypeError(
+            f"shard {text!r} needs 1 <= K <= N <= {MAX_REVIEW_SHARDS}"
+        )
+    return index, count
+
+
+def review_shard_of(submission_id: str, count: int) -> int:
+    """The shard, 1..count, that reviews this submission.
+
+    A digest rather than `hash()`, which Python salts per process: two jobs
+    must agree on the answer, and so must one job and its next pass.
+    """
+    digest = hashlib.sha256(submission_id.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % count + 1
+
+
 def request_another_pass(
     depth: int,
     max_reviews: int | None,
     *,
     workflow: str = REVIEW_WORKFLOW,
     limit: int = MAX_PASSES,
+    shard: tuple[int, int] | None = None,
 ) -> bool:
     """Ask for one more pass, because this one left work it never attempted.
 
-    Nothing is carried across but the depth: the next pass re-derives its work
-    from the private records, so a dispatch that is dropped costs latency and
-    never work. Failure here is deliberately not fatal, because the schedule is
-    still behind this and a pass that did its job should not go red.
+    Nothing is carried across but the depth, and for a sharded review job its
+    shard: the next pass re-derives its work from the private records, so a
+    dispatch that is dropped costs latency and never work. A shard asks only
+    for itself, so one busy shard does not start passes of the others. Failure
+    here is deliberately not fatal, because the schedule is still behind this
+    and a pass that did its job should not go red.
     """
     if depth + 1 >= limit:
         print(f"::warning::not asking for another pass: {limit} passes is the limit "
@@ -10161,6 +10245,8 @@ def request_another_pass(
     fields = ["-f", f"depth={depth + 1}"]
     if max_reviews is not None:
         fields += ["-f", f"max_reviews={max_reviews}"]
+    if shard is not None:
+        fields += ["-f", f"shard={shard[0]}/{shard[1]}"]
     result = run(
         ["gh", "workflow", "run", workflow, "--repo", STATE_REPO, "--ref", "main", *fields],
         check=False,
@@ -12340,6 +12426,10 @@ def auto(args: argparse.Namespace) -> int:
     lane = getattr(args, "lane", None) or "all"
     if lane not in AUTO_LANES:
         raise ReviewerError(f"unknown lane {lane!r}")
+    shard = getattr(args, "shard", None)
+    if shard is not None and lane != "review":
+        # Registration is one job by design, and the `all` lane registers.
+        raise ReviewerError("--shard applies only to --lane review")
     if lane == "registration":
         return auto_registrations(args)
     depth = int(getattr(args, "dispatch_depth", 0) or 0)
@@ -12370,6 +12460,20 @@ def auto(args: argparse.Namespace) -> int:
         print(f"leaving {len(to_register)} registration(s) and {len(to_finalize)} "
               "finalization(s) to the registration job")
         to_register, to_finalize = [], []
+    if shard is not None:
+        # Every review-lane write this pass makes to a record (the abandon, the
+        # renderability check, the review and its settlement) is to a record in
+        # its own shard, so two shards never write the same record. Every one
+        # of those writes stays conditional on the sha read here, so a
+        # withdrawal or server write in between is refused, as before.
+        index, count = shard
+        mine = lambda rows: [  # noqa: E731
+            row for row in rows if review_shard_of(row["id"], count) == index
+        ]
+        total = len(to_review) + len(exhausted) + len(cooling)
+        to_review, exhausted, cooling = mine(to_review), mine(exhausted), mine(cooling)
+        print(f"shard {index}/{count}: {len(to_review) + len(exhausted) + len(cooling)} "
+              f"of {total} review-lane record(s)")
     if len(to_register) > 1:
         # A process may die while its allocation remains durable. Let that
         # submission finish before an earlier queue entry repeatedly discovers
@@ -12695,7 +12799,7 @@ def auto(args: argparse.Namespace) -> int:
     # submission's success. Requiring progress as well stops a pass that
     # achieved nothing from asking for a repeat of itself.
     if getattr(args, "self_dispatch", False) and advanced and unattempted:
-        request_another_pass(depth, args.max_reviews)
+        request_another_pass(depth, args.max_reviews, shard=shard)
 
     return 1 if failures else 0
 
@@ -13223,6 +13327,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="review: everything but registration; registration: only finalize and "
         "register consented submissions; all: both, one registration per pass",
+    )
+    auto_parser.add_argument(
+        "--shard",
+        type=parse_review_shard,
+        default=None,
+        metavar="K/N",
+        help="review lane: review only the submissions whose id hashes to shard K of N, "
+        "so N review jobs can run at once without sharing a record (default: all of them)",
     )
     auto_parser.add_argument(
         "--credential-seconds",

@@ -627,6 +627,20 @@ authority on identifiers, two jobs writing State at once cannot write the same
 record or allocate the same identifier. The default `--lane all` keeps the old
 single-job behaviour of one registration per pass.
 
+The review lane may itself run as several jobs at once. `palomar-review auto
+--lane review --shard K/N` (N at most 8) reviews, delivers and abandons only
+the records whose id falls in shard K of N, by the first eight bytes of the
+SHA-256 of the id, so each record belongs to exactly one shard for its whole
+life and two shards never write the same submission record. A shard that leaves
+work asks for its own next pass (`shard=K/N` in the dispatch), so the chain of
+one shard never starts passes of another. Without `--shard` the lane reviews the
+whole queue as before. State's `reviewer.yml` runs one job per shard, each in
+its own concurrency group, and each job keeps its review workspace as the
+`review-packets-<run id>-shard-<K>` artifact. The files several jobs share
+stay safe under that concurrency: the open-submission index and service alerts
+already treat a refused conditional write as something for a later pass, and a
+review whose timing write loses the race rereads and appends rather than failing.
+
 A confidential submission's runs are in the private
 `PalomarRegistry/PalomarConfidentialRuns`, and the reviewer dispatches its
 `render.yml` and downloads its verification and render artifacts with the same
@@ -916,7 +930,8 @@ Both attempts are billed, so the rejected one is its own `spend.json` entry,
 marked `"attempt": "rejected"`. If the retry is not a JSON object either, the
 pass fails. Every failed pass, whatever the cause, raises an error that names
 its failure class, the pass, the engine, its exit status, the length of its
-output and where the raw output is kept (the `review-packets-<run id>` artifact
+output and where the raw output is kept (the `review-packets-<run id>` artifact,
+or `review-packets-<run id>-shard-<K>` from a sharded review job,
 and path, or the confidential workspace, which is never uploaded):
 
 ```text
