@@ -66,6 +66,7 @@ ARCHIVE_OWNER = "PalomarArchive"
 ARCHIVE_USER = "PalomarArchivist"
 ARCHIVE_RULESET_NAME = "Palomar immutable preservation tags"
 ARCHIVE_TAG_PATTERN = "refs/tags/palomar/**/*"
+ARCHIVE_BRANCH_RULESET_NAME = "Palomar archive: only the palomar branch"
 ARCHIVE_READY_ATTEMPTS = 60
 ARCHIVE_RETRY_SECONDS = 5
 # The one branch an archive repository carries, so that its front page shows a
@@ -1939,22 +1940,43 @@ def _archive_ruleset_body() -> dict[str, Any]:
     }
 
 
-def _archive_ruleset_matches(
-    ruleset: dict[str, Any], *, require_visible_bypass_actors: bool = True
-) -> bool:
-    """Check the immutable rules a credential is allowed to observe.
+def _archive_branch_ruleset_body() -> dict[str, Any]:
+    """The ruleset that keeps a plain archive repository to its one branch.
 
-    GitHub deliberately omits ``bypass_actors`` unless the caller has
-    Administration permission on the ruleset. The archive account has that
-    permission only while creating a fork; after it is demoted to Write, the
-    other fields remain observable but this one disappears from the response.
+    The `palomar` branch carries submitted files, `.github/dependabot.yml`
+    included, and Dependabot then pushes its own branches into the archive.
+    Nothing but `refs/heads/palomar` may be created or moved. The reviewer's
+    own writes are untouched: `point_archive_branch` creates or moves only the
+    excluded branch, and preservation refs are tags, which a branch ruleset
+    does not target.
     """
-    expected = _archive_ruleset_body()
+    return {
+        "name": ARCHIVE_BRANCH_RULESET_NAME,
+        "target": "branch",
+        "enforcement": "active",
+        "bypass_actors": [],
+        "conditions": {
+            "ref_name": {
+                "include": ["~ALL"],
+                "exclude": [f"refs/heads/{ARCHIVE_BRANCH}"],
+            }
+        },
+        "rules": [{"type": "creation"}, {"type": "update"}],
+    }
+
+
+def _ruleset_matches(
+    ruleset: dict[str, Any],
+    expected: dict[str, Any],
+    expected_rules: set[tuple[Any, Any]],
+    *,
+    require_visible_bypass_actors: bool,
+) -> bool:
     # `update_allows_fetch_and_merge` lets a fork's sync move a protected ref.
     # GitHub keeps it on a fork's ruleset but drops it from a plain
     # repository's, where it has nothing to allow, so there a bare `update`
-    # rule means the same as the one Palomar wrote. Only an explicit `true`
-    # would loosen it.
+    # rule means the same as one with the parameter false. Only an explicit
+    # `true` would loosen it.
     actual_rules = {
         (
             rule.get("type"),
@@ -1975,53 +1997,97 @@ def _archive_ruleset_matches(
             or (not require_visible_bypass_actors and "bypass_actors" not in ruleset)
         )
         and ruleset.get("conditions") == expected["conditions"]
-        and actual_rules == {("update", False), ("deletion", None)}
+        and actual_rules == expected_rules
     )
 
 
-def _ensure_archive_ruleset(fork_repository: str) -> None:
-    """Install or repair the repository-level immutable-tag policy."""
-    response = archive_api(f"repos/{fork_repository}/rulesets?includes_parents=false")
-    rulesets = _json_list_response(response, f"listing rulesets for {fork_repository}")
-    matches = [item for item in rulesets if item.get("name") == ARCHIVE_RULESET_NAME]
-    if len(matches) > 1:
-        raise ReviewerError(f"archive fork {fork_repository} has duplicate Palomar rulesets")
+def _archive_ruleset_matches(
+    ruleset: dict[str, Any], *, require_visible_bypass_actors: bool = True
+) -> bool:
+    """Check the immutable rules a credential is allowed to observe.
 
-    metadata = _archive_get(f"repos/{fork_repository}", f"checking access to {fork_repository}")
-    permissions = metadata.get("permissions") if isinstance(metadata, dict) else None
-    is_admin = isinstance(permissions, dict) and permissions.get("admin") is True
-    body = _archive_ruleset_body()
+    GitHub deliberately omits ``bypass_actors`` unless the caller has
+    Administration permission on the ruleset. The archive account has that
+    permission only while creating a fork; after it is demoted to Write, the
+    other fields remain observable but this one disappears from the response.
+    """
+    return _ruleset_matches(
+        ruleset,
+        _archive_ruleset_body(),
+        {("update", False), ("deletion", None)},
+        require_visible_bypass_actors=require_visible_bypass_actors,
+    )
 
-    if matches:
-        ruleset_id = matches[0].get("id")
+
+def _archive_branch_ruleset_matches(
+    ruleset: dict[str, Any], *, require_visible_bypass_actors: bool = True
+) -> bool:
+    """Check the branch rules, with the same bypass-actor redaction as the tag rules."""
+    return _ruleset_matches(
+        ruleset,
+        _archive_branch_ruleset_body(),
+        {("creation", None), ("update", False)},
+        require_visible_bypass_actors=require_visible_bypass_actors,
+    )
+
+
+def _ensure_one_archive_ruleset(
+    fork_repository: str,
+    rulesets: list[Any],
+    *,
+    is_admin: bool,
+    body: dict[str, Any],
+    matches: Callable[..., bool],
+    label: str,
+    required: bool,
+) -> None:
+    """Install, repair or verify one named ruleset on an archive repository.
+
+    A ruleset that is missing or wrong while the account can no longer repair
+    it refuses when ``required``, and is otherwise announced as a warning.
+    """
+    named = [
+        item for item in rulesets if isinstance(item, dict) and item.get("name") == body["name"]
+    ]
+    if len(named) > 1:
+        raise ReviewerError(f"archive fork {fork_repository} has duplicate {label} rulesets")
+
+    def unrepairable(message: str) -> None:
+        if required:
+            raise ReviewerError(message)
+        print(f"::warning::{message}; an organization owner must apply it")
+
+    if named:
+        ruleset_id = named[0].get("id")
         if not isinstance(ruleset_id, int):
             raise ReviewerError(f"archive fork {fork_repository} returned an invalid ruleset id")
         current = _json_response(
             archive_api(f"repos/{fork_repository}/rulesets/{ruleset_id}"),
-            f"checking the immutable-tag ruleset on {fork_repository}",
+            f"checking the {label} ruleset on {fork_repository}",
         )
-        if not _archive_ruleset_matches(
-            current, require_visible_bypass_actors=is_admin
-        ):
-            if not is_admin:
-                raise ReviewerError(
-                    f"immutable-tag ruleset on {fork_repository} is incorrect and the archive "
-                    "account cannot repair it"
-                )
-            archive_api(
-                f"repos/{fork_repository}/rulesets/{ruleset_id}",
-                method="PUT",
-                body=body,
+        if matches(current, require_visible_bypass_actors=is_admin):
+            return
+        if not is_admin:
+            unrepairable(
+                f"{label} ruleset on {fork_repository} is incorrect and the archive "
+                "account cannot repair it"
             )
+            return
+        archive_api(
+            f"repos/{fork_repository}/rulesets/{ruleset_id}",
+            method="PUT",
+            body=body,
+        )
     else:
         if not is_admin:
-            raise ReviewerError(
-                f"archive fork {fork_repository} has no immutable-tag ruleset and the archive "
+            unrepairable(
+                f"archive fork {fork_repository} has no {label} ruleset and the archive "
                 "account cannot create it"
             )
+            return
         created = _json_response(
             archive_api(f"repos/{fork_repository}/rulesets", method="POST", body=body),
-            f"creating the immutable-tag ruleset on {fork_repository}",
+            f"creating the {label} ruleset on {fork_repository}",
         )
         ruleset_id = created.get("id")
         if not isinstance(ruleset_id, int):
@@ -2029,12 +2095,52 @@ def _ensure_archive_ruleset(fork_repository: str) -> None:
 
     verified = _json_response(
         archive_api(f"repos/{fork_repository}/rulesets/{ruleset_id}"),
-        f"verifying the immutable-tag ruleset on {fork_repository}",
+        f"verifying the {label} ruleset on {fork_repository}",
     )
-    if not _archive_ruleset_matches(
-        verified, require_visible_bypass_actors=is_admin
-    ):
-        raise ReviewerError(f"immutable-tag ruleset verification failed for {fork_repository}")
+    if not matches(verified, require_visible_bypass_actors=is_admin):
+        raise ReviewerError(f"{label} ruleset verification failed for {fork_repository}")
+
+
+def _ensure_archive_ruleset(fork_repository: str) -> None:
+    """Install or repair the repository-level archive policy.
+
+    Every archive repository gets the immutable-tag ruleset. A plain archive
+    repository also gets the branch ruleset that leaves `palomar` as its only
+    branch. A GitHub fork does not: it carries its source's branches by design,
+    so there is no single-branch invariant to keep; Dependabot does not run on
+    forks unless someone enables it there; and the forks predate this rule, so
+    the demoted account could only ever report it missing.
+    """
+    response = archive_api(f"repos/{fork_repository}/rulesets?includes_parents=false")
+    rulesets = _json_list_response(response, f"listing rulesets for {fork_repository}")
+
+    metadata = _archive_get(f"repos/{fork_repository}", f"checking access to {fork_repository}")
+    permissions = metadata.get("permissions") if isinstance(metadata, dict) else None
+    is_admin = isinstance(permissions, dict) and permissions.get("admin") is True
+    is_fork = isinstance(metadata, dict) and metadata.get("fork") is True
+
+    _ensure_one_archive_ruleset(
+        fork_repository,
+        rulesets,
+        is_admin=is_admin,
+        body=_archive_ruleset_body(),
+        matches=_archive_ruleset_matches,
+        label="immutable-tag",
+        required=True,
+    )
+    if not is_fork:
+        # The tag ruleset protects what a record cites, so its absence
+        # refuses. This one keeps third-party branches out; an existing
+        # repository missing it after demotion is reported, not refused.
+        _ensure_one_archive_ruleset(
+            fork_repository,
+            rulesets,
+            is_admin=is_admin,
+            body=_archive_branch_ruleset_body(),
+            matches=_archive_branch_ruleset_matches,
+            label="single-branch",
+            required=False,
+        )
 
 
 def _drop_archive_admin(fork_repository: str) -> None:
