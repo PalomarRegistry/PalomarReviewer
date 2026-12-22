@@ -189,8 +189,21 @@ QUALIFIED_CHALLENGE_REPOSITORY_LABELS = {
     "leanprover/cslib": "CSLib",
 }
 DATABASE_CHECK_POLL_SECONDS = 15
-DATABASE_PR_FIELDS = "state,mergeStateStatus,headRefOid"
+# The head branch names the registration, so a change is only ever closed for
+# the submission and version it was opened for; the head commit and the
+# opening say when the head arrived, which is what a validation that never
+# started is timed from.
+DATABASE_PR_FIELDS = "state,mergeStateStatus,headRefOid,headRefName,commits,createdAt"
 DATABASE_VALIDATE_WORKFLOW = "validate.yml"
+# GitHub has created no validation run at all for a change's `opened` event
+# (PalomarDatabase#2755 waited eleven days for one). Updating the branch does
+# nothing while main has not moved, which is exactly when a day lock is held,
+# so the change is closed and reopened instead: `pull_request: reopened` starts
+# the workflow for the same head. Only once Actions has had this long to attach
+# a run, and at most this many times per head commit, counted from the change's
+# own reopen events the way reruns are counted from the run's own attempt.
+DATABASE_MISSING_VALIDATION_SECONDS = 600
+DATABASE_REOPEN_ATTEMPT_LIMIT = 2
 # A database validation that failed is rerun, because the failures seen in
 # production were the runner failing to download its pinned tooling (HTTP 503
 # and 504), not the change being invalid. The bound is on the run's attempt
@@ -10374,6 +10387,170 @@ def rerun_failed_validation(pr: int, failed_run: dict[str, Any] | None) -> bool:
     return True
 
 
+def _head_committed_at(view: dict[str, Any]) -> str | None:
+    """When the change's current head arrived, if the view says.
+
+    The later of the head commit and the opening of the change: a registration
+    that resumes pushes a commit made before the change existed.
+    """
+    head = view.get("headRefOid")
+    commits = view.get("commits")
+    if not isinstance(head, str) or not head or not isinstance(commits, list):
+        return None
+    for commit in reversed(commits):
+        if isinstance(commit, dict) and commit.get("oid") == head:
+            stamp = commit.get("committedDate")
+            if not isinstance(stamp, str):
+                return None
+            opened = view.get("createdAt")
+            return max(stamp, opened) if isinstance(opened, str) else stamp
+    return None
+
+
+def _database_pr_reopened_at(pr: int) -> list[str]:
+    """When the change was reopened, newest last, from its own timeline."""
+    owner, name = DATABASE_REPO.split("/", 1)
+    query = (
+        "query($owner: String!, $name: String!, $number: Int!) {"
+        " repository(owner: $owner, name: $name) { pullRequest(number: $number) {"
+        " timelineItems(itemTypes: [REOPENED_EVENT], last: 20) {"
+        " nodes { ... on ReopenedEvent { createdAt } } } } } }"
+    )
+    answer = json.loads(gh([
+        "api", "graphql", "-f", f"query={query}",
+        "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}",
+    ]))
+    nodes = (
+        (((answer.get("data") or {}).get("repository") or {}).get("pullRequest") or {})
+        .get("timelineItems", {}).get("nodes")
+    ) if isinstance(answer, dict) else None
+    if not isinstance(nodes, list):
+        raise ReviewerError(f"could not read the reopen events of database PR #{pr}")
+    return sorted(
+        node["createdAt"] for node in nodes
+        if isinstance(node, dict) and isinstance(node.get("createdAt"), str)
+    )
+
+
+def retrigger_missing_validation(pr: int, committed_at: str) -> bool:
+    """Close and reopen a change whose head GitHub never started validating.
+
+    Called only for an open change with no validation run of any kind for its
+    head, never for one that is queued or running. Returns whether the change
+    was reopened. A change left closed by a reopen that failed is reported as
+    an error: the registration pass would otherwise read it as abandoned.
+    """
+    try:
+        reopened = [stamp for stamp in _database_pr_reopened_at(pr) if stamp >= committed_at]
+    except (ReviewerError, json.JSONDecodeError) as error:
+        print(f"::warning::database PR #{pr}: no validation has started for its head, and "
+              f"its reopen history cannot be read ({str(error)[:200]}); leaving it alone")
+        return False
+    if len(reopened) >= DATABASE_REOPEN_ATTEMPT_LIMIT:
+        print(f"::warning::database PR #{pr}: no validation has started for its head after "
+              f"{len(reopened)} reopenings; not reopening it again")
+        return False
+    if reopened and _seconds_since(reopened[-1]) < DATABASE_MISSING_VALIDATION_SECONDS:
+        return False  # Actions is still being given time to see the last reopening
+    print(f"database PR #{pr}: no validation has started for a head committed at "
+          f"{committed_at}; closing and reopening it to start one")
+    closed = run(["gh", "pr", "close", str(pr), "--repo", DATABASE_REPO], check=False)
+    if closed.returncode:
+        detail = (closed.stderr or closed.stdout or "").strip()[:300]
+        print(f"::warning::could not close database PR #{pr} to restart its validation: {detail}")
+        return False
+    for _ in range(2):
+        reopen = run(["gh", "pr", "reopen", str(pr), "--repo", DATABASE_REPO], check=False)
+        if not reopen.returncode:
+            return True
+    detail = (reopen.stderr or reopen.stdout or "").strip()[:300]
+    print(f"::error::database PR #{pr} was closed to restart its validation and could not be "
+          f"reopened: {detail} -- reopen it by hand with `gh pr reopen {pr} --repo "
+          f"{DATABASE_REPO}`")
+    return False
+
+
+def _expected_registration_branch(state: dict[str, Any]) -> str | None:
+    """The one branch a submission's registration change can have been opened on."""
+    attempt = state.get("registration_attempt")
+    version = attempt.get("version") if isinstance(attempt, dict) else None
+    try:
+        return registration_checkpoint.branch(str(state.get("id")), version)
+    except ReviewerError:
+        return None
+
+
+def close_withdrawn_registration(state: dict[str, Any], pr: int, head_ref: object) -> bool:
+    """Close a withdrawn submission's registration change, unmerged, for good.
+
+    Only on positive evidence: the caller has just read the record as
+    withdrawn and not registered, and the change's head branch is exactly the
+    one registering this submission and version opened. A failure to close it
+    or to delete its branch is a warning, never a failed pass: the next pass
+    looks again, and the State stall report names it if nothing ever does.
+    """
+    if state.get("status") != "withdrawn" or state.get("registered_entry"):
+        return False
+    expected = _expected_registration_branch(state)
+    if expected is None or head_ref != expected:
+        print(f"::warning::{state.get('id')}: withdrawn, but database PR #{pr} is on "
+              f"{head_ref!r} rather than its registration branch {expected!r}; leaving it open")
+        return False
+    print(f"{state['id']}: withdrawn; closing database PR #{pr} unmerged")
+    closed = run(
+        ["gh", "pr", "close", str(pr), "--repo", DATABASE_REPO, "--delete-branch"], check=False
+    )
+    if closed.returncode:
+        detail = (closed.stderr or closed.stdout or "").strip()[:300]
+        print(f"::warning::could not close database PR #{pr} of withdrawn {state['id']}, "
+              f"or delete its branch: {detail}")
+        return False
+    return True
+
+
+REGISTRATION_BRANCH_RE = re.compile(r"submission-([0-9a-z]{12})-v([1-9][0-9]*)")
+
+
+def close_withdrawn_registration_prs() -> int:
+    """Close every open registration change whose submitter has withdrawn.
+
+    A withdrawn record leaves the open queue in the pass that first reads it,
+    so a change that pass did not close (it was still validating, the close
+    failed, or the runner died) was never looked at again. This asks the
+    database which registration changes are open instead, which also finds one
+    opened by a registration that died before recording it. One query per pass,
+    and a State read only for submissions with an open change.
+    """
+    listed = json.loads(gh([
+        "pr", "list", "--repo", DATABASE_REPO, "--state", "open", "--base", "main",
+        "--limit", "200", "--json", "number,headRefName,isCrossRepository",
+    ]))
+    candidates: dict[str, list[tuple[int, str]]] = {}
+    for item in listed if isinstance(listed, list) else []:
+        if not isinstance(item, dict) or item.get("isCrossRepository") is not False:
+            continue
+        number, head_ref = item.get("number"), item.get("headRefName")
+        match = REGISTRATION_BRANCH_RE.fullmatch(head_ref) if isinstance(head_ref, str) else None
+        if type(number) is int and number > 0 and match:
+            candidates.setdefault(match.group(1), []).append((number, head_ref))
+    if not candidates:
+        return 0
+    closed = 0
+    states = submission_states(sorted(candidates))
+    for submission_id, changes in sorted(candidates.items()):
+        state = states.get(submission_id)
+        if state is None or state.get("status") != "withdrawn":
+            continue
+        for number, head_ref in changes:
+            recorded = state.get("registration_pr")
+            if recorded is not None and recorded != number:
+                print(f"::warning::{submission_id}: withdrawn with database PR #{recorded} "
+                      f"recorded, but #{number} is open on its branch; leaving it open")
+                continue
+            closed += close_withdrawn_registration(state, number, head_ref)
+    return closed
+
+
 def await_database_checks(pr: int, wait_seconds: float) -> dict[str, Any]:
     """Wait for the database change to become mergeable, or provably not.
 
@@ -10386,6 +10563,7 @@ def await_database_checks(pr: int, wait_seconds: float) -> dict[str, Any]:
     updated_branch = False
     rerun_of: tuple[object, object] | None = None
     reran_validation = False
+    retriggered_validation = False
     while True:
         view = view_database_pr(pr)
         merge_state = str(view.get("mergeStateStatus") or "UNKNOWN").upper()
@@ -10406,6 +10584,22 @@ def await_database_checks(pr: int, wait_seconds: float) -> dict[str, Any]:
             if rerun_failed_validation(pr, view.get("validation_run")):
                 rerun_of = observed_key
                 view["validation"] = "pending"
+        elif (
+            view["validation"] == "pending"
+            and view.get("validation_run") is None
+            and not retriggered_validation
+            and str(view.get("state") or "").upper() == "OPEN"
+            # A conflict starts nothing, and BEHIND is updated below, which
+            # makes a new head and with it a new run.
+            and merge_state not in {"DIRTY", "BEHIND"}
+        ):
+            committed_at = _head_committed_at(view)
+            if (
+                committed_at is not None
+                and _seconds_since(committed_at) >= DATABASE_MISSING_VALIDATION_SECONDS
+            ):
+                retriggered_validation = True  # once per wait, like a rerun
+                retrigger_missing_validation(pr, committed_at)
         if (
             str(view.get("state") or "").upper() != "OPEN"
             or merge_state == "DIRTY"
@@ -10449,6 +10643,18 @@ def advance_registration(record: dict[str, Any], wait_seconds: float) -> bool:
     view = await_database_checks(pr, wait_seconds)
     state = str(view.get("state") or "").upper()
     if state == "OPEN":
+        # Merging is the registration, and there is no taking it back, so
+        # consent is re-read here rather than trusted from the top of the pass.
+        # A submitter can withdraw while the render and the database checks are
+        # still running, and registering opened this change without disturbing
+        # the status it found, so a withdrawn record still carries one. Read
+        # before asking whether the change is mergeable: a withdrawn record
+        # leaves the open queue in this pass, so a change not closed now,
+        # whatever its checks say, is closed only by the database-side sweep.
+        fresh = submission_state(record["id"])
+        if fresh is not None and fresh.get("status") == "withdrawn":
+            close_withdrawn_registration(fresh, pr, view.get("headRefName"))
+            return False
         merge_state = str(view.get("mergeStateStatus") or "UNKNOWN").upper()
         if merge_state != "CLEAN" or view["validation"] != "passed":
             if merge_state != "CLEAN":
@@ -10468,12 +10674,6 @@ def advance_registration(record: dict[str, Any], wait_seconds: float) -> bool:
         head = view.get("headRefOid")
         if not isinstance(head, str) or not head:
             raise ReviewerError(f"database PR #{pr} reported no head commit to merge")
-        # Merging is the registration, and there is no taking it back, so
-        # consent is re-read here rather than trusted from the top of the pass.
-        # A submitter can withdraw while the render and the database checks are
-        # still running, and registering opened this change without disturbing
-        # the status it found, so a withdrawn record still carries one.
-        fresh = submission_state(record["id"])
         if (
             fresh is None
             or fresh.get("status") != "review-ready"
@@ -12325,6 +12525,13 @@ def auto_registrations(args: argparse.Namespace) -> int:
     spent = lambda: (  # noqa: E731
         time.monotonic() >= start_by or credential_left() < REGISTRATION_START_RESERVE_SECONDS
     )
+    try:
+        # Once a pass. Closing such a change frees no lock: its identifier is
+        # already public, so the lock stays for an operator to reconcile.
+        close_withdrawn_registration_prs()
+    except (ReviewerError, json.JSONDecodeError) as error:
+        print(f"::warning::could not look for registration changes left open by "
+              f"withdrawn submissions: {str(error)[:300]}")
     while True:
         if tries and spent():
             break  # the next run reads the queue afresh, with a fresh credential
