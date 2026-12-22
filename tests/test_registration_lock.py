@@ -505,6 +505,7 @@ class BackoffLaneTests(unittest.TestCase):
             mock.patch.object(cli, "_write_open_index"),
             mock.patch.object(cli, "register", side_effect=register),
             mock.patch.object(cli, "advance_registration", return_value=False),
+            mock.patch.object(cli, "close_withdrawn_registration_prs", return_value=0),
             mock.patch.object(
                 cli.time, "sleep", side_effect=lambda seconds: (sleeps.append(seconds),
                                                                 self.lapse(store)),

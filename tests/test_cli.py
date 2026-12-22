@@ -7668,6 +7668,13 @@ class SubmissionListingTests(ScansThroughSubmissionState, unittest.TestCase):
 class AutomaticLoopTests(ScansThroughSubmissionState, unittest.TestCase):
     """Each pass advances a submission by one step, and never past consent."""
 
+    def setUp(self):
+        super().setUp()
+        # The database-side sweep has tests of its own; here it finds nothing.
+        sweep = mock.patch.object(cli, "close_withdrawn_registration_prs", return_value=0)
+        sweep.start()
+        self.addCleanup(sweep.stop)
+
     def records(self, *rows):
         by_id = {row["id"]: row for row in rows}
         return (
@@ -9171,12 +9178,34 @@ class DatabaseChangeWaitTests(unittest.TestCase):
                 raise ReviewerError("gh api failed (1): Resource not accessible")
             return json.dumps(self.OPEN_CLEAN)
 
+        standing = {"id": "a" * 12, "registration_pr": 7, "status": "review-ready",
+                    "registration_consent": True}
         with (
             mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "submission_state", return_value=dict(standing)),
+            mock.patch.object(cli, "finalize") as finalized,
+        ):
+            self.assertFalse(cli.advance_registration(dict(standing), 0))
+        finalized.assert_not_called()
+
+    def test_an_unreadable_record_neither_merges_nor_closes_nor_stops_the_pass(self):
+        """The re-read now comes before the mergeability check, so a State
+        outage reaches changes that are not ready yet as well."""
+        answer, seen = self.gh([self.OPEN_CLEAN], self.passed())
+        commands = []
+        with (
+            mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "run", side_effect=lambda command, **kwargs: (
+                commands.append(command[1:]),
+                SimpleNamespace(returncode=0, stdout="", stderr=""))[1]),
+            mock.patch.object(cli, "submission_state",
+                              side_effect=ReviewerError("could not read state.json")),
             mock.patch.object(cli, "finalize") as finalized,
         ):
             self.assertFalse(cli.advance_registration({"id": "a" * 12, "registration_pr": 7}, 0))
         finalized.assert_not_called()
+        self.assertNotIn(["pr", "merge"], [call[:2] for call in seen])
+        self.assertNotIn(["pr", "close"], [call[:2] for call in commands])
 
     def test_a_run_for_another_commit_or_event_is_not_this_validation(self):
         """The query is a filter, not a promise: the endpoint documents no
@@ -9228,6 +9257,233 @@ class DatabaseChangeWaitTests(unittest.TestCase):
         api = [a for a in seen if a and a[0] == "api"][0]
         self.assertIn(f"head_sha={'e' * 40}", api[1])
         self.assertIn(cli.DATABASE_VALIDATE_WORKFLOW, api[1])
+
+
+def _ago(seconds):
+    moment = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=seconds)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class StuckDatabaseChangeTests(unittest.TestCase):
+    """A registration change GitHub never validated, or whose submitter left."""
+
+    HEAD = "e" * 40
+    BRANCH = "submission-aaaaaaaaaaaa-v1"
+
+    def view(self, committed_seconds_ago=3600, **overrides):
+        return {
+            "state": "OPEN", "mergeStateStatus": "CLEAN", "headRefOid": self.HEAD,
+            "headRefName": self.BRANCH,
+            "commits": [{"oid": self.HEAD, "committedDate": _ago(committed_seconds_ago)}],
+            **overrides,
+        }
+
+    def database(self, view, *, runs=(), reopened=(), listed=(), fail=()):
+        """Answer gh: the view, Actions, the reopen timeline, and the open list.
+
+        `fail` names `pr` subcommands (close, reopen) whose `run` fails.
+        """
+        seen, commands = [], []
+
+        def answer(args, **kwargs):
+            seen.append(args)
+            if args[:2] == ["api", "graphql"]:
+                nodes = [{"createdAt": stamp} for stamp in reopened]
+                return json.dumps({"data": {"repository": {"pullRequest": {
+                    "timelineItems": {"nodes": nodes}}}}})
+            if args and args[0] == "api":
+                return json.dumps({"workflow_runs": list(runs)})
+            if args[:2] == ["pr", "view"]:
+                return json.dumps(view)
+            if args[:2] == ["pr", "list"]:
+                return json.dumps(list(listed))
+            raise AssertionError(f"unexpected gh call {args}")
+
+        def fake_run(command, **kwargs):
+            commands.append(command[1:])
+            failed = command[1:3] in [["pr", name] for name in fail]
+            return SimpleNamespace(returncode=1 if failed else 0, stdout="",
+                                   stderr="boom" if failed else "")
+
+        return answer, fake_run, seen, commands
+
+    def wait(self, view, **kwargs):
+        answer, fake_run, seen, commands = self.database(view, **kwargs)
+        with (
+            mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "run", side_effect=fake_run),
+            mock.patch.object(cli.time, "sleep"),
+        ):
+            result = cli.await_database_checks(7, 0)
+        return result, commands
+
+    def pr_commands(self, commands):
+        return [c[:2] for c in commands if c[:1] == ["pr"]]
+
+    def test_a_head_with_no_validation_run_is_closed_and_reopened(self):
+        """PalomarDatabase#2755 waited eleven days: GitHub created no run for
+        its `opened` event, and updating the branch did nothing with main
+        unmoved."""
+        view, commands = self.wait(self.view())
+        self.assertEqual(self.pr_commands(commands), [["pr", "close"], ["pr", "reopen"]])
+        close = commands[0]
+        self.assertNotIn("--delete-branch", close, "reopening needs the branch")
+        self.assertEqual(view["validation"], "pending")
+
+    def test_a_new_head_is_given_time_for_actions_to_attach_its_run(self):
+        _, commands = self.wait(self.view(committed_seconds_ago=60))
+        self.assertEqual(self.pr_commands(commands), [])
+        # A resumed registration pushes an older commit into a new change.
+        _, commands = self.wait(self.view(createdAt=_ago(60)))
+        self.assertEqual(self.pr_commands(commands), [])
+
+    def test_a_queued_or_running_validation_is_never_disturbed(self):
+        for status in ("queued", "in_progress"):
+            with self.subTest(status=status):
+                _, commands = self.wait(
+                    self.view(), runs=[validation_run(self.HEAD, None, status=status)]
+                )
+                self.assertEqual(self.pr_commands(commands), [])
+
+    def test_reopening_stops_at_its_bound_for_one_head(self):
+        reopened = [_ago(3000), _ago(2000)]
+        _, commands = self.wait(self.view(), reopened=reopened)
+        self.assertEqual(self.pr_commands(commands), [])
+
+    def test_reopenings_before_the_current_head_do_not_count(self):
+        reopened = [_ago(9000), _ago(8000)]
+        _, commands = self.wait(self.view(committed_seconds_ago=3600), reopened=reopened)
+        self.assertEqual(self.pr_commands(commands), [["pr", "close"], ["pr", "reopen"]])
+
+    def test_a_recent_reopening_is_given_time_before_another(self):
+        _, commands = self.wait(self.view(), reopened=[_ago(60)])
+        self.assertEqual(self.pr_commands(commands), [])
+
+    def test_conflicted_behind_or_unreadable_changes_are_not_reopened(self):
+        for merge_state in ("DIRTY", "BEHIND"):
+            with self.subTest(merge_state=merge_state):
+                _, commands = self.wait(self.view(mergeStateStatus=merge_state))
+                self.assertNotIn(["pr", "close"], self.pr_commands(commands))
+        _, commands = self.wait(self.view(commits=None))
+        self.assertEqual(self.pr_commands(commands), [], "no head time, no reopening")
+
+    def test_a_change_that_cannot_be_reopened_is_reported_as_an_error(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            _, commands = self.wait(self.view(), fail=("reopen",))
+        self.assertEqual(self.pr_commands(commands).count(["pr", "reopen"]), 2)
+        self.assertIn("::error::database PR #7 was closed", output.getvalue())
+
+    def withdrawn(self, **overrides):
+        return {
+            "id": "aaaaaaaaaaaa", "status": "withdrawn", "registration_pr": 7,
+            "registration_attempt": {"schema_version": 3, "version": 1},
+            **overrides,
+        }
+
+    def advance(self, view, fresh, **kwargs):
+        answer, fake_run, seen, commands = self.database(view, **kwargs)
+        with (
+            mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "run", side_effect=fake_run),
+            mock.patch.object(cli, "submission_state", return_value=fresh),
+            mock.patch.object(cli, "finalize") as finalized,
+        ):
+            moved = cli.advance_registration(
+                {"id": "aaaaaaaaaaaa", "registration_pr": 7, "status": "review-ready"}, 0
+            )
+        finalized.assert_not_called()
+        self.assertNotIn(["pr", "merge"], [call[:2] for call in seen])
+        return moved, commands
+
+    def test_a_withdrawn_change_is_closed_whatever_its_checks_say(self):
+        """c7lggdbxl08c withdrew 83 seconds after its change opened. The
+        change was only looked at once its checks were green, and the record
+        then left the queue, so #3179 stayed open."""
+        pending = self.view(committed_seconds_ago=30)
+        for view in (pending, self.view(mergeStateStatus="DIRTY"), self.view()):
+            with self.subTest(view=view["mergeStateStatus"]):
+                moved, commands = self.advance(
+                    view, self.withdrawn(), runs=[validation_run(self.HEAD)]
+                )
+                self.assertFalse(moved)
+                closes = [c for c in commands if c[:2] == ["pr", "close"]]
+                self.assertEqual(len(closes), 1)
+                self.assertIn("--delete-branch", closes[0])
+
+    def test_only_positive_evidence_of_withdrawal_closes_a_change(self):
+        for fresh in (
+            None,
+            self.withdrawn(status="registration-paused"),
+            self.withdrawn(registered_entry="entries/x.json"),
+            self.withdrawn(registration_attempt={"schema_version": 3, "version": 2}),
+            self.withdrawn(registration_attempt=None),
+        ):
+            with self.subTest(fresh=fresh):
+                _, commands = self.advance(
+                    self.view(), fresh, runs=[validation_run(self.HEAD, None,
+                                                             status="in_progress")]
+                )
+                self.assertNotIn(["pr", "close"], self.pr_commands(commands))
+
+    def test_a_close_that_fails_is_a_warning(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            moved, _ = self.advance(self.view(), self.withdrawn(), fail=("close",),
+                                    runs=[validation_run(self.HEAD)])
+        self.assertFalse(moved)
+        self.assertIn("::warning::could not close database PR #7", output.getvalue())
+
+    def sweep(self, listed, states, **kwargs):
+        answer, fake_run, seen, commands = self.database(self.view(), listed=listed, **kwargs)
+        with (
+            mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "run", side_effect=fake_run),
+            mock.patch.object(cli, "submission_states",
+                              side_effect=lambda ids: {name: states.get(name) for name in ids}),
+        ):
+            closed = cli.close_withdrawn_registration_prs()
+        return closed, [c for c in commands if c[:2] == ["pr", "close"]]
+
+    def test_the_sweep_closes_withdrawn_changes_that_left_the_queue(self):
+        listed = [
+            {"number": 7, "headRefName": self.BRANCH, "isCrossRepository": False},
+            {"number": 8, "headRefName": "submission-bbbbbbbbbbbb-v1",
+             "isCrossRepository": False},
+            {"number": 9, "headRefName": "submission-cccccccccccc-v2",
+             "isCrossRepository": False},
+            {"number": 10, "headRefName": "submission-dddddddddddd-v1",
+             "isCrossRepository": True},
+            {"number": 11, "headRefName": "some-maintenance-branch",
+             "isCrossRepository": False},
+        ]
+        states = {
+            "aaaaaaaaaaaa": self.withdrawn(),
+            "bbbbbbbbbbbb": {"id": "bbbbbbbbbbbb", "status": "review-ready",
+                             "registration_pr": 8,
+                             "registration_attempt": {"version": 1}},
+            # Opened by a registration that died before recording it.
+            "cccccccccccc": self.withdrawn(id="cccccccccccc", registration_pr=None,
+                                           registration_attempt={"version": 2}),
+            "dddddddddddd": self.withdrawn(id="dddddddddddd", registration_pr=10),
+        }
+        closed, closes = self.sweep(listed, states)
+        self.assertEqual(closed, 2)
+        self.assertEqual([c[2] for c in closes], ["7", "9"])
+
+    def test_the_sweep_leaves_a_change_the_record_does_not_name(self):
+        listed = [{"number": 12, "headRefName": self.BRANCH, "isCrossRepository": False}]
+        closed, closes = self.sweep(listed, {"aaaaaaaaaaaa": self.withdrawn()})
+        self.assertEqual((closed, closes), (0, []))
+
+    def test_the_sweep_reads_no_state_when_nothing_is_open(self):
+        answer, fake_run, _, _ = self.database(self.view(), listed=[])
+        with (
+            mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "submission_states") as read,
+        ):
+            self.assertEqual(cli.close_withdrawn_registration_prs(), 0)
+        read.assert_not_called()
 
 
 class SelfDispatchTests(ScansThroughSubmissionState, unittest.TestCase):

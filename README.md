@@ -722,7 +722,18 @@ as a submitter-owned `verification-failed` diagnostic naming the result to
 update, rather than pausing for an operator who cannot act on it. A failed
 PalomarDatabase `Validate database` run is rerun with `--failed` until its
 attempt number reaches three, which needs `Actions: write` on the Database for
-the reviewer credential; after that it waits for a person. After correcting the cause, an operator uses
+the reviewer credential; after that it waits for a person. A Database change
+whose head has no `Validate database` run at all ten minutes after the head
+was committed and the change opened (GitHub sometimes creates none for the
+`opened` event) is closed and
+reopened, which starts one even when `main` has not moved; at most twice per
+head commit, counted from the change's own reopen events. A change whose
+submitter has withdrawn is closed unmerged, with its branch deleted, as soon as
+a registration pass reads the record as withdrawn and the change's head branch
+is exactly `submission-ID-vN` for its reserved version. Each registration pass
+also lists the open Database changes, so one left open after its record left
+the queue is still closed; the day lock stays held, because the identifier is
+already public. After correcting the cause, an operator uses
 the State workflow's `retry_registration` input, or runs
 `palomar-review retry-registration --submission ID` with explicit State-write
 authority. That command revalidates the repository, commit, write proof,
