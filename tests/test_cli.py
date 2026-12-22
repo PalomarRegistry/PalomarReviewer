@@ -9178,12 +9178,34 @@ class DatabaseChangeWaitTests(unittest.TestCase):
                 raise ReviewerError("gh api failed (1): Resource not accessible")
             return json.dumps(self.OPEN_CLEAN)
 
+        standing = {"id": "a" * 12, "registration_pr": 7, "status": "review-ready",
+                    "registration_consent": True}
         with (
             mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "submission_state", return_value=dict(standing)),
+            mock.patch.object(cli, "finalize") as finalized,
+        ):
+            self.assertFalse(cli.advance_registration(dict(standing), 0))
+        finalized.assert_not_called()
+
+    def test_an_unreadable_record_neither_merges_nor_closes_nor_stops_the_pass(self):
+        """The re-read now comes before the mergeability check, so a State
+        outage reaches changes that are not ready yet as well."""
+        answer, seen = self.gh([self.OPEN_CLEAN], self.passed())
+        commands = []
+        with (
+            mock.patch.object(cli, "gh", side_effect=answer),
+            mock.patch.object(cli, "run", side_effect=lambda command, **kwargs: (
+                commands.append(command[1:]),
+                SimpleNamespace(returncode=0, stdout="", stderr=""))[1]),
+            mock.patch.object(cli, "submission_state",
+                              side_effect=ReviewerError("could not read state.json")),
             mock.patch.object(cli, "finalize") as finalized,
         ):
             self.assertFalse(cli.advance_registration({"id": "a" * 12, "registration_pr": 7}, 0))
         finalized.assert_not_called()
+        self.assertNotIn(["pr", "merge"], [call[:2] for call in seen])
+        self.assertNotIn(["pr", "close"], [call[:2] for call in commands])
 
     def test_a_run_for_another_commit_or_event_is_not_this_validation(self):
         """The query is a filter, not a promise: the endpoint documents no

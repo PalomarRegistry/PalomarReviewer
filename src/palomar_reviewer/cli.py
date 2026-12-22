@@ -10651,7 +10651,14 @@ def advance_registration(record: dict[str, Any], wait_seconds: float) -> bool:
         # before asking whether the change is mergeable: a withdrawn record
         # leaves the open queue in this pass, so a change not closed now,
         # whatever its checks say, is closed only by the database-side sweep.
-        fresh = submission_state(record["id"])
+        try:
+            fresh = submission_state(record["id"])
+        except ReviewerError as error:
+            # Unreadable is never evidence of withdrawal, and never consent:
+            # the merge below refuses it, and the rest of the pass goes on.
+            print(f"::warning::{record['id']}: cannot re-read its State record: "
+                  f"{str(error)[:300]}")
+            fresh = None
         if fresh is not None and fresh.get("status") == "withdrawn":
             close_withdrawn_registration(fresh, pr, view.get("headRefName"))
             return False
