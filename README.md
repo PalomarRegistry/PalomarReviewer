@@ -336,6 +336,50 @@ on the status page. Every write is conditional on the blob it read, and anything
 not `review-failed`, including a withdrawn submission, is refused. The State
 workflow's `requeue_review` input runs the single-submission form.
 
+An operator can put one submission at the front of the review queue with
+
+```bash
+PALOMAR_ALLOW_STATE_WRITES=1 palomar-review prioritize \
+  --submission ID --reason "why it should go first" --apply
+```
+
+run with any `gh` login that can write `PalomarSubmissionState` and dispatch
+its workflows. Without `--apply` it only reports what it would do. It refuses
+a submission that is not `awaiting-review` (one already `reviewing`, already
+reviewed, still verifying, withdrawn, or out of review attempts), adds the id
+to `index/open.json` if the index has lost it, and appends
+`{id, requested_by, requested_at, reason}` to the ordered `entries` of
+`index/review-priority.json` (schema version 1, at most 32 requests, a reason
+of at most 200 characters), with `requested_by` the `gh` login. The write is
+conditional on the blob it read and is retried against a concurrent write.
+Asking again for a submission already in the list changes nothing. It then
+dispatches `reviewer.yml` (both shards, so it needs no shard count), and
+`--no-dispatch` skips that.
+
+The request lives in State and not in a dispatch input because GitHub keeps at
+most one pending run per concurrency group: a request carried by a dispatch is
+lost as soon as a routine dispatch replaces it. A file survives any number of
+dropped dispatches, because every pass reads it. It is a separate file rather
+than a field of the submission record so that asking for priority never
+competes with the server and the review for the record's blob, and so that a
+pass learns every request with one read.
+
+Each pass reviews the requested submissions of its own shard first, in request
+order, and then the rest in arrival order. Priority only reorders: shard
+ownership is unchanged, so two review jobs still never take the same record,
+and a request does not shorten a failed review's retry backoff or override the
+review cap. A running pass reads the file again between reviews (at most once a
+minute), so a request made during a pass of its shard waits for the review in
+progress rather than for the rest of the pass, provided the pass already held
+that record; otherwise the next pass, which the command dispatched, takes it
+first. A file the pass cannot read or parse costs the order and nothing else.
+The pass removes a request once its review is delivered, and at the start of
+each pass removes any request whose submission the pass saw is no longer
+`awaiting-review` or `reviewing`, unless the request is less than 15 minutes
+older than the pass's read of the queue (so a request recorded just after a
+pass read an older copy of the record survives). Both removals are conditional
+writes against the live file, retried after a refusal, and never fail a pass.
+
 A failed attempt does not pay again for the passes it completed. When the
 automatic pass's review or delivery fails, it keeps those pass results in
 `submissions/<id>/review-checkpoint.json` in State (never for a confidential

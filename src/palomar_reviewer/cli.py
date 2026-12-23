@@ -20,7 +20,7 @@ import tarfile
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -10228,6 +10228,328 @@ def review_shard_of(submission_id: str, count: int) -> int:
     return int.from_bytes(digest[:8], "big") % count + 1
 
 
+# An operator can put a submission at the front of its shard's review queue.
+# The request is a file in State rather than a dispatch input, because GitHub
+# keeps at most one pending run per concurrency group and drops the rest: a
+# request carried in a dispatch was cancelled by the next routine dispatch
+# before it ever ran. A file survives any number of dropped dispatches, and
+# every pass of the right shard reads it.
+#
+# It is its own file rather than a field on the submission record, so that
+# asking for priority never competes with the server and the passes for the
+# record's blob, and so that a pass learns every request with one read instead
+# of one per open submission.
+REVIEW_PRIORITY_PATH = "index/review-priority.json"
+REVIEW_PRIORITY_SCHEMA_VERSION = 1
+# A front of the queue is only useful while it is short.
+MAX_REVIEW_PRIORITY_ENTRIES = 32
+MAX_REVIEW_PRIORITY_REASON = 200
+REVIEW_PRIORITY_WRITE_ATTEMPTS = 4
+# A pass drops a request only once it is older than this when the pass read the
+# queue. The operator checks the record before recording the request, but a
+# pass that read the queue a moment earlier can hold a copy from before the
+# record became reviewable, and must not take that as a sign the request is
+# finished with.
+REVIEW_PRIORITY_PRUNE_GRACE_SECONDS = 15 * 60
+# How often a running pass looks again for requests made since it started, so
+# a request waits for the review in progress rather than for the whole pass.
+REVIEW_PRIORITY_REREAD_SECONDS = 60
+GITHUB_LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
+
+
+def _priority_entry_valid(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and set(entry) == {"id", "requested_by", "requested_at", "reason"}
+        and isinstance(entry["id"], str)
+        and SUBMISSION_ID_RE.fullmatch(entry["id"]) is not None
+        and isinstance(entry["requested_by"], str)
+        and GITHUB_LOGIN_RE.fullmatch(entry["requested_by"]) is not None
+        and isinstance(entry["requested_at"], str)
+        and TIMESTAMP_RE.fullmatch(entry["requested_at"]) is not None
+        and isinstance(entry["reason"], str)
+        and 0 < len(entry["reason"]) <= MAX_REVIEW_PRIORITY_REASON
+        and "\n" not in entry["reason"]
+        and "\r" not in entry["reason"]
+    )
+
+
+def read_review_priority() -> tuple[list[dict[str, Any]], str | None]:
+    """The operator's priority requests, in order, and the blob they were read at.
+
+    An absent file is an empty list. A malformed one raises, and so does an
+    unreadable one: the caller decides whether that may stop it.
+    """
+    document = state_json(REVIEW_PRIORITY_PATH)
+    if document is None:
+        return [], None
+    blob_sha = document.get("_blob_sha")
+    entries = document.get("entries")
+    if (
+        document.get("schema_version") != REVIEW_PRIORITY_SCHEMA_VERSION
+        or set(document) - {"_blob_sha"} != {"schema_version", "entries"}
+        or not isinstance(entries, list)
+        or not all(_priority_entry_valid(entry) for entry in entries)
+        or len({entry["id"] for entry in entries}) != len(entries)
+    ):
+        raise ReviewerError(f"{REVIEW_PRIORITY_PATH} is malformed; repair it by hand")
+    return entries, blob_sha
+
+
+def _pass_review_priority() -> list[dict[str, Any]]:
+    """The priority requests as a pass sees them: never a reason to stop.
+
+    Priority only reorders work the pass would do anyway, so a file the pass
+    cannot read or parse costs the order and nothing else.
+    """
+    try:
+        return read_review_priority()[0]
+    except (ReviewerError, ValueError) as error:
+        print(f"::warning::ignoring the review priority requests: {error}", file=sys.stderr)
+        return []
+
+
+def is_conditional_write_refusal(error: Exception) -> bool:
+    """A refused compare-and-swap: 409 for a moved blob, 422 for a lost create."""
+    return is_stale_write(error) or "HTTP 422" in str(error)
+
+
+def update_review_priority(
+    change: Callable[[list[dict[str, Any]]], list[dict[str, Any]] | None], message: str
+) -> list[dict[str, Any]] | None:
+    """Apply `change` to the live requests under a conditional write.
+
+    `change` gets the entries as they are now and returns the new list, or
+    None to leave the file alone. A write refused because something else wrote
+    first is retried against what that write left, so an operator's request
+    and a pass's cleanup never erase one another. Returns what was written, or
+    None if nothing needed writing.
+    """
+    for attempt in range(REVIEW_PRIORITY_WRITE_ATTEMPTS):
+        entries, blob_sha = read_review_priority()
+        updated = change([dict(entry) for entry in entries])
+        if updated is None or updated == entries:
+            return None
+        try:
+            put_state(
+                REVIEW_PRIORITY_PATH,
+                {"schema_version": REVIEW_PRIORITY_SCHEMA_VERSION, "entries": updated},
+                message,
+                blob_sha=blob_sha,
+            )
+            return updated
+        except ReviewerError as error:
+            if not is_conditional_write_refusal(error) or attempt == REVIEW_PRIORITY_WRITE_ATTEMPTS - 1:
+                raise
+            time.sleep(1.0 + attempt)
+    raise AssertionError("review priority retry limit was not enforced")
+
+
+def prioritised(rows: list[dict[str, Any]], entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`rows` with the requested ones first, in request order, the rest as they were.
+
+    Only reorders: a request for a record that is not among `rows`, because it
+    is in another shard, waiting out a backoff or no longer awaiting review,
+    adds nothing and removes nothing.
+    """
+    rank = {entry["id"]: position for position, entry in enumerate(entries)}
+    first = sorted((row for row in rows if row["id"] in rank), key=lambda row: rank[row["id"]])
+    return [*first, *(row for row in rows if row["id"] not in rank)]
+
+
+def _stale_priority_ids(
+    entries: list[dict[str, Any]], records: list[dict[str, Any]], read_at: dt.datetime
+) -> set[str]:
+    """Requests whose submission the pass saw is no longer waiting for review.
+
+    `records` is every open record the pass read, from every shard, so this
+    does not depend on which shard is asking. A request made within the grace
+    period before the pass read them is never stale.
+    """
+    statuses = {record["id"]: record.get("status") for record in records}
+    cutoff = read_at - dt.timedelta(seconds=REVIEW_PRIORITY_PRUNE_GRACE_SECONDS)
+    stale = set()
+    for entry in entries:
+        try:
+            requested = dt.datetime.strptime(
+                entry["requested_at"], "%Y-%m-%dT%H:%M:%SZ"
+            ).replace(tzinfo=dt.UTC)
+        except ValueError:
+            requested = dt.datetime.min.replace(tzinfo=dt.UTC)
+        if requested >= cutoff:
+            continue
+        if statuses.get(entry["id"]) not in REVIEWABLE_STATUSES:
+            stale.add(entry["id"])
+    return stale
+
+
+def drop_review_priority(ids: set[str], why: str) -> None:
+    """Remove finished requests. Never fails a pass: a later pass tries again."""
+    if not ids:
+        return
+    try:
+        written = update_review_priority(
+            lambda entries: [entry for entry in entries if entry["id"] not in ids],
+            f"Drop {len(ids)} review priority request(s) {why}",
+        )
+    except (ReviewerError, ValueError) as error:
+        print(f"::warning::could not drop finished review priority requests: {error}",
+              file=sys.stderr)
+        return
+    if written is not None:
+        print(f"dropped review priority for {', '.join(sorted(ids))} {why}")
+
+
+def prune_review_priority(
+    entries: list[dict[str, Any]], records: list[dict[str, Any]], read_at: dt.datetime
+) -> None:
+    """Drop the requests this pass saw are finished with.
+
+    Staleness is decided against what the pass read, and the write is decided
+    against the live file, so a request recorded after the pass read it is
+    never dropped by this pass.
+    """
+    stale = _stale_priority_ids(entries, records, read_at)
+    if stale and os.environ.get("PALOMAR_ALLOW_STATE_WRITES") == "1":
+        drop_review_priority(stale, "that are no longer awaiting review")
+
+
+def review_order(
+    rows: list[dict[str, Any]], entries: list[dict[str, Any]], requested: set[str] | None = None
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """The pass's reviews in order, looking again for priority as it goes.
+
+    A pass runs for most of an hour. Reading the requests again between
+    reviews means a request made while a pass of its shard is running waits
+    for the review in progress, not for the rest of the pass. Only records the
+    pass already holds can be moved; one that became reviewable after the
+    pass read the queue waits for the next pass, which a request dispatches.
+    Every id requested along the way is added to `requested`.
+    """
+    requested = set() if requested is None else requested
+    requested.update(entry["id"] for entry in entries)
+    remaining = prioritised(rows, entries)
+    read_at = time.monotonic()
+    position = 0
+    while remaining:
+        if time.monotonic() - read_at >= REVIEW_PRIORITY_REREAD_SECONDS:
+            entries = _pass_review_priority()
+            requested.update(entry["id"] for entry in entries)
+            remaining = prioritised(remaining, entries)
+            read_at = time.monotonic()
+        yield position, remaining.pop(0)
+        position += 1
+
+
+def _github_login() -> str:
+    login = gh(["api", "user", "--jq", ".login"]).strip()
+    if not GITHUB_LOGIN_RE.fullmatch(login):
+        raise ReviewerError("gh did not report a usable GitHub login for the operator")
+    return login
+
+
+def prioritize_review(args: argparse.Namespace) -> int:
+    """Put one submission at the front of its shard's review queue.
+
+    Records the request in State, where every pass of the submission's shard
+    reads it, and then asks for a pass so the request is acted on soon even if
+    the review jobs are idle. Without `--apply` this only reports what it would
+    do.
+    """
+    submission_id = str(args.submission)
+    if not SUBMISSION_ID_RE.fullmatch(submission_id):
+        raise ReviewerError("submission id is malformed")
+    reason = " ".join(str(args.reason or "").split())
+    if not reason or len(reason) > MAX_REVIEW_PRIORITY_REASON:
+        raise ReviewerError(
+            f"--reason must say why, in at most {MAX_REVIEW_PRIORITY_REASON} characters"
+        )
+    apply = bool(getattr(args, "apply", False))
+    if apply and os.environ.get("PALOMAR_ALLOW_STATE_WRITES") != "1":
+        raise ReviewerError(
+            f"prioritize --apply changes {REVIEW_PRIORITY_PATH}: set PALOMAR_ALLOW_STATE_WRITES=1"
+        )
+    record = submission_state(submission_id)
+    if record is None:
+        raise ReviewerError(f"{submission_id} has no record in {STATE_REPO}")
+    if confidential_withdrawn(record):
+        raise ReviewerError(f"{submission_id} has been withdrawn; nothing was prioritised")
+    status = record.get("status")
+    if status == "reviewing":
+        raise ReviewerError(
+            f"{submission_id} is already being reviewed, or its review died and the next "
+            "pass of its shard restarts it; nothing was prioritised"
+        )
+    if status != "awaiting-review":
+        raise ReviewerError(
+            f"{submission_id} is {status}, not awaiting-review; nothing was prioritised"
+        )
+    if _exhausted_review(record):
+        raise ReviewerError(
+            f"{submission_id} has used its review attempts and will be abandoned; "
+            "requeue it with `palomar-review requeue-review` once the cause is fixed"
+        )
+    entries, _ = read_review_priority()
+    if any(entry["id"] == submission_id for entry in entries):
+        position = [entry["id"] for entry in entries].index(submission_id) + 1
+        print(f"{submission_id} is already priority request {position} of {len(entries)}")
+    elif len(entries) >= MAX_REVIEW_PRIORITY_ENTRIES:
+        raise ReviewerError(
+            f"{REVIEW_PRIORITY_PATH} already holds {len(entries)} requests, the most it may"
+        )
+    if _cooling_review(record):
+        print(f"::warning::{submission_id} is waiting out a retry backoff until "
+              f"{record.get('review_retry_after')}; priority puts it first after that, not before")
+    login = _github_login()
+    if not apply:
+        print(f"would ask, as {login}, for {submission_id} to be reviewed next: {reason}")
+        print("preview only: rerun with --apply and PALOMAR_ALLOW_STATE_WRITES=1")
+        return 0
+
+    # A record the queue index does not name is invisible to every pass until
+    # the weekly rebuild, so priority alone would not bring it forward.
+    index = open_index()
+    if submission_id not in index["open"]:
+        updated_index = {key: value for key, value in index.items() if key != "_blob_sha"}
+        updated_index["open"] = [*index["open"], submission_id]
+        put_state(OPEN_INDEX_PATH, updated_index, f"Queue {submission_id} for review",
+                  blob_sha=index.get("_blob_sha"))
+        print(f"added {submission_id} to {OPEN_INDEX_PATH}")
+
+    entry = {"id": submission_id, "requested_by": login, "requested_at": utc_now(), "reason": reason}
+
+    def add(current: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        if any(item["id"] == submission_id for item in current):
+            return None
+        if len(current) >= MAX_REVIEW_PRIORITY_ENTRIES:
+            raise ReviewerError(
+                f"{REVIEW_PRIORITY_PATH} already holds {len(current)} requests, the most it may"
+            )
+        return [*current, entry]
+
+    written = update_review_priority(add, f"Prioritise the review of {submission_id}")
+    if written is not None:
+        print(f"recorded priority request {len(written)} of {len(written)} for {submission_id}")
+
+    if getattr(args, "dispatch", True):
+        # Both shards, not only this submission's: which shard owns it is the
+        # State workflow's shard count, and a pass with nothing of its own
+        # costs a runner a minute. A dispatch dropped behind a pending run is
+        # harmless now, because that run reads the request too.
+        result = run(
+            ["gh", "workflow", "run", REVIEW_WORKFLOW, "--repo", STATE_REPO, "--ref", "main"],
+            check=False,
+        )
+        if result.returncode:
+            detail = (result.stderr or result.stdout or "").strip()[:400]
+            raise ReviewerError(
+                f"the request is recorded, but a pass could not be dispatched ({detail}); "
+                "the next scheduled or server-dispatched pass will act on it"
+            )
+        print(f"dispatched {REVIEW_WORKFLOW}; the next pass of the submission's shard reviews it first")
+    return 0
+
+
 def request_another_pass(
     depth: int,
     max_reviews: int | None,
@@ -12666,7 +12988,13 @@ def auto(args: argparse.Namespace) -> int:
     deadline = time.monotonic() + float(budget)
     pass_remaining = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
 
-    to_review, to_register, to_finalize, exhausted, cooling = submissions_needing_work()
+    read_at = dt.datetime.now(dt.UTC)
+    records = open_submissions()
+    to_review, to_register, to_finalize, exhausted, cooling = submissions_needing_work(records)
+    # Read after the records, so a request is never older than the copy of its
+    # record this pass judges it by.
+    priority = _pass_review_priority()
+    prune_review_priority(priority, records, read_at)
     if lane == "review" and (to_register or to_finalize):
         # The registration job owns every consented record from here on, so
         # the two jobs never write the same record or contend for one
@@ -12764,7 +13092,8 @@ def auto(args: argparse.Namespace) -> int:
     # refused again.
     credits_exhausted = False
     review_succeeded = False  # by a review that had been waiting for credit
-    for position, record in enumerate(to_review):
+    prioritised_ids: set[str] = set()
+    for position, record in review_order(to_review, priority, prioritised_ids):
         if credits_exhausted:
             continue
         if reviews_started >= args.max_reviews or position >= MAX_RENDER_CHECKS_PER_PASS:
@@ -12832,6 +13161,8 @@ def auto(args: argparse.Namespace) -> int:
             if not record.get("registry_correction"):
                 record_review_duration(time.monotonic() - started)
             advanced += 1
+            if record["id"] in prioritised_ids:
+                drop_review_priority({record["id"]}, "whose review was delivered")
             # Only a review that had waited for credit proves the outage is
             # over; checking on every success would cost a read per pass.
             review_succeeded |= record.get("review_error") == CREDIT_OUTAGE_REVIEW_ERROR
@@ -13632,6 +13963,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="write the change (needs PALOMAR_ALLOW_STATE_WRITES=1); otherwise preview",
     )
     requeue_parser.set_defaults(func=requeue_review)
+    prioritize_parser = commands.add_parser(
+        "prioritize",
+        help="put one submission awaiting review at the front of its shard's review queue",
+    )
+    prioritize_parser.add_argument("--submission", type=str, required=True)
+    prioritize_parser.add_argument(
+        "--reason",
+        type=str,
+        required=True,
+        help=f"why, in at most {MAX_REVIEW_PRIORITY_REASON} characters; kept with the request",
+    )
+    prioritize_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help=f"record the request in {REVIEW_PRIORITY_PATH} (needs PALOMAR_ALLOW_STATE_WRITES=1) "
+        "and dispatch a review pass; otherwise preview",
+    )
+    prioritize_parser.add_argument(
+        "--no-dispatch",
+        dest="dispatch",
+        action="store_false",
+        help="record the request without dispatching a pass",
+    )
+    prioritize_parser.set_defaults(func=prioritize_review)
     locks_parser = commands.add_parser(
         "registration-locks",
         help="list durable registration allocation locks",
