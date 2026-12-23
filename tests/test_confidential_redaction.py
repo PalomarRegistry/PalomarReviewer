@@ -425,7 +425,9 @@ class FailureLogTests(unittest.TestCase):
 
         record = confidential_record(status="awaiting-review")
         output = io.StringIO()
-        with mock.patch.object(
+        with mock.patch.object(cli, "open_submissions", return_value=[record]), mock.patch.object(
+            cli, "read_review_priority", return_value=([], None)
+        ), mock.patch.object(
             cli, "submissions_needing_work", return_value=([record], [], [], [], [])
         ), mock.patch.object(
             cli, "begin_renderability_check", side_effect=ReviewerError(CANARY)

@@ -287,6 +287,10 @@ class ScansThroughSubmissionState:
         stub = scan_through_submission_state()
         stub.start()
         self.addCleanup(stub.stop)
+        # No priority requests unless a test makes some.
+        priority = mock.patch.object(cli, "read_review_priority", return_value=([], None))
+        priority.start()
+        self.addCleanup(priority.stop)
 
 
 class ReviewerTests(UsesCapabilities, unittest.TestCase):
@@ -9824,6 +9828,336 @@ class SelfDispatchTests(ScansThroughSubmissionState, unittest.TestCase):
         ):
             self.assertFalse(cli.request_another_pass(0, 3))
         ran.assert_not_called()
+
+
+class ReviewPriorityTests(ScansThroughSubmissionState, unittest.TestCase):
+    """An operator's request puts one submission at the front of its shard."""
+
+    records = SelfDispatchTests.records
+    row = SelfDispatchTests.row
+    opts = SelfDispatchTests.opts
+    queued = SelfDispatchTests.queued
+    shard_rows = SelfDispatchTests.shard_rows
+    run_shard = SelfDispatchTests.run_shard
+    reviewing = SelfDispatchTests.reviewing
+
+    def entry(self, ident, requested_at="2026-08-01T00:00:00Z", **fields):
+        return {"id": ident, "requested_by": "kim-em", "requested_at": requested_at,
+                "reason": "asked for by its author", **fields}
+
+    def pass_with(self, rows, entries, shard=None, **overrides):
+        """One pass with these requests: what it began reviewing, in order."""
+        with (
+            mock.patch.object(cli, "read_review_priority", return_value=(entries, "p1")),
+            mock.patch.object(cli, "prune_review_priority") as prune,
+            mock.patch.object(cli, "drop_review_priority") as drop,
+        ):
+            reviewed, _abandoned, _again = self.run_shard(rows, shard, **overrides)
+        return reviewed, prune, drop
+
+    def test_requested_submissions_are_reviewed_first_in_request_order(self):
+        rows = self.queued(6)
+        ids = sorted(row["id"] for row in rows)  # the arrival order, as all share a time
+        reviewed, _, drop = self.pass_with(rows, [self.entry(ids[4]), self.entry(ids[2])])
+        self.assertEqual(reviewed, [ids[4], ids[2], ids[0], ids[1], ids[3], ids[5]])
+        self.assertEqual([call.args[0] for call in drop.call_args_list], [{ids[4]}, {ids[2]}],
+                         "each delivered request is dropped")
+
+    def test_a_request_moves_its_submission_inside_the_review_cap(self):
+        rows = self.queued(6)
+        last = max(row["id"] for row in rows)
+        reviewed, _, _ = self.pass_with(rows, [self.entry(last)], max_reviews=1)
+        self.assertEqual(reviewed, [last])
+
+    def test_a_shard_honours_only_requests_for_its_own_records(self):
+        rows = self.shard_rows()
+        ready = [row["id"] for row in rows if row["status"] == "awaiting-review"
+                 and "review_retry_after" not in row and "review_attempts" not in row]
+        first = [ident for ident in ready if cli.review_shard_of(ident, 2) == 1]
+        second = [ident for ident in ready if cli.review_shard_of(ident, 2) == 2]
+        self.assertTrue(len(first) > 1 and len(second) > 1)
+        entries = [self.entry(second[-1]), self.entry(first[-1])]
+        one, _, _ = self.pass_with(rows, entries, shard=(1, 2))
+        two, _, _ = self.pass_with(rows, entries, shard=(2, 2))
+        self.assertEqual(one[0], first[-1])
+        self.assertEqual(two[0], second[-1])
+        self.assertFalse(set(one) & set(two), "priority never moves a record between shards")
+        self.assertEqual(sorted(one), sorted(first))
+        self.assertEqual(sorted(two), sorted(second))
+
+    def test_a_request_for_a_record_that_is_not_ready_changes_nothing(self):
+        rows = [*self.queued(3), self.row("zzzzzzzzzzzz", status="review-ready"),
+                self.row("yyyyyyyyyyyy", status="awaiting-review",
+                         review_retry_after=cli.utc_after(600))]
+        reviewed, _, _ = self.pass_with(
+            rows, [self.entry("zzzzzzzzzzzz"), self.entry("yyyyyyyyyyyy"),
+                   self.entry("xxxxxxxxxxxx")],
+        )
+        self.assertEqual(reviewed, sorted(row["id"] for row in self.queued(3)),
+                         "a backoff is not overridden and the arrival order is kept")
+
+    def test_an_unreadable_request_file_costs_only_the_order(self):
+        rows = self.queued(3)
+        with (
+            mock.patch.object(cli, "read_review_priority",
+                              side_effect=ReviewerError("is malformed")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            reviewed, _, _ = self.run_shard(rows, None)
+        self.assertEqual(reviewed, sorted(row["id"] for row in rows))
+        self.assertIn("ignoring the review priority requests", err.getvalue())
+
+    def test_a_request_made_during_a_pass_moves_the_rest_of_it(self):
+        rows = self.queued(4)
+        ids = sorted(row["id"] for row in rows)
+        reads = [([], "p1"), ([self.entry(ids[3])], "p2")]
+        clock = [0.0]
+        reviewed = []
+
+        def review(step):
+            # Each review takes longer than the interval between rereads.
+            if not step.apply:
+                reviewed.append(step.submission)
+                clock[0] += cli.REVIEW_PRIORITY_REREAD_SECONDS
+            return 0
+
+        with (
+            self.reviewing(rows, review=review),
+            mock.patch.object(cli, "read_review_priority",
+                              side_effect=lambda: reads.pop(0) if len(reads) > 1 else reads[0]),
+            mock.patch.object(cli.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(cli, "discard_review_checkpoint"),
+            mock.patch.object(cli, "prune_review_priority"),
+            mock.patch.object(cli, "drop_review_priority") as drop,
+        ):
+            cli.auto(self.opts(max_reviews=100, self_dispatch=False))
+        self.assertEqual(reviewed, [ids[0], ids[3], ids[1], ids[2]])
+        drop.assert_called_once_with({ids[3]}, "whose review was delivered")
+
+    def test_the_order_function_only_reorders(self):
+        rows = [{"id": name} for name in ("a", "b", "c", "d")]
+        entries = [self.entry("c"), self.entry("q"), self.entry("a")]
+        self.assertEqual([row["id"] for row in cli.prioritised(rows, entries)],
+                         ["c", "a", "b", "d"])
+        self.assertEqual(cli.prioritised(rows, []), rows)
+
+    def test_finished_requests_are_stale_and_fresh_ones_are_not(self):
+        read_at = dt.datetime(2026, 12, 23, 12, 0, tzinfo=dt.UTC)
+        old, new = "2026-12-23T11:00:00Z", "2026-12-23T11:50:00Z"
+        records = [
+            {"id": "aaaaaaaaaaaa", "status": "awaiting-review"},
+            {"id": "bbbbbbbbbbbb", "status": "reviewing"},
+            {"id": "cccccccccccc", "status": "review-ready"},
+            {"id": "dddddddddddd", "status": "verifying"},
+        ]
+        entries = [self.entry("aaaaaaaaaaaa", old), self.entry("bbbbbbbbbbbb", old),
+                   self.entry("cccccccccccc", old), self.entry("eeeeeeeeeeee", old),
+                   self.entry("dddddddddddd", new), self.entry("ffffffffffff", new)]
+        self.assertEqual(cli._stale_priority_ids(entries, records, read_at),
+                         {"cccccccccccc", "eeeeeeeeeeee"},
+                         "delivered or closed requests go; a request newer than the "
+                         "pass's copy of its record stays")
+
+    def test_pruning_rereads_the_live_file_and_retries_a_refused_write(self):
+        files = [([self.entry("cccccccccccc"), self.entry("aaaaaaaaaaaa")], "s1"),
+                 ([self.entry("cccccccccccc"), self.entry("aaaaaaaaaaaa"),
+                   self.entry("gggggggggggg", "2026-12-23T11:59:00Z")], "s2")]
+        written = []
+
+        def put(path, value, message, blob_sha=None):
+            written.append(([entry["id"] for entry in value["entries"]], blob_sha))
+            if blob_sha == "s1":
+                raise ReviewerError("gh: sha does not match (HTTP 409)")
+            return "s3"
+
+        read_at = dt.datetime(2026, 12, 23, 12, 0, tzinfo=dt.UTC)
+        with (
+            mock.patch.dict(os.environ, {"PALOMAR_ALLOW_STATE_WRITES": "1"}),
+            mock.patch.object(cli, "read_review_priority", side_effect=files),
+            mock.patch.object(cli, "put_state", side_effect=put),
+            mock.patch.object(cli.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cli.prune_review_priority(
+                files[0][0], [{"id": "aaaaaaaaaaaa", "status": "awaiting-review"}], read_at
+            )
+        self.assertEqual(written, [(["aaaaaaaaaaaa"], "s1"),
+                                   (["aaaaaaaaaaaa", "gggggggggggg"], "s2")],
+                         "a request recorded meanwhile survives the cleanup")
+
+    def test_a_cleanup_that_keeps_losing_is_a_warning(self):
+        with (
+            mock.patch.object(cli, "read_review_priority",
+                              return_value=([self.entry("cccccccccccc")], "s1")),
+            mock.patch.object(cli, "put_state", side_effect=ReviewerError("HTTP 422")) as put,
+            mock.patch.object(cli.time, "sleep"),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            cli.drop_review_priority({"cccccccccccc"}, "for a test")
+        self.assertEqual(put.call_count, cli.REVIEW_PRIORITY_WRITE_ATTEMPTS)
+        self.assertIn("could not drop", err.getvalue())
+
+
+class ReviewPriorityFileTests(unittest.TestCase):
+    def test_an_absent_file_is_no_requests(self):
+        with mock.patch.object(cli, "state_json", return_value=None):
+            self.assertEqual(cli.read_review_priority(), ([], None))
+
+    def test_a_well_formed_file_is_read_with_its_blob(self):
+        entry = {"id": "aaaaaaaaaaaa", "requested_by": "kim-em",
+                 "requested_at": "2026-12-01T00:00:00Z", "reason": "why"}
+        with mock.patch.object(cli, "state_json", return_value={
+                "schema_version": 1, "entries": [entry], "_blob_sha": "s"}):
+            self.assertEqual(cli.read_review_priority(), ([entry], "s"))
+
+    def test_a_malformed_file_is_refused(self):
+        entry = {"id": "aaaaaaaaaaaa", "requested_by": "kim-em",
+                 "requested_at": "2026-12-01T00:00:00Z", "reason": "why"}
+        for document in (
+            {"schema_version": 2, "entries": []},
+            {"schema_version": 1, "entries": [], "extra": 1},
+            {"schema_version": 1, "entries": [{"id": "aaaaaaaaaaaa"}]},
+            {"schema_version": 1, "entries": [entry, entry]},
+            {"schema_version": 1, "entries": [{**entry, "reason": "a\nb"}]},
+            {"schema_version": 1, "entries": [{**entry, "requested_at": "yesterday"}]},
+            {"schema_version": 1, "entries": [{**entry, "id": "../../x"}]},
+        ):
+            with (
+                self.subTest(document=document),
+                mock.patch.object(cli, "state_json", return_value={**document, "_blob_sha": "s"}),
+                self.assertRaisesRegex(ReviewerError, "malformed"),
+            ):
+                cli.read_review_priority()
+
+
+class PrioritizeCommandTests(unittest.TestCase):
+    """`palomar-review prioritize` records a request and asks for a pass."""
+
+    def args(self, **overrides):
+        return SimpleNamespace(**{"submission": "aaaaaaaaaaaa", "reason": "the author asked",
+                                  "apply": True, "dispatch": True, **overrides})
+
+    def invoke(self, record, entries=(), index=None, dispatch_code=0, **overrides):
+        writes, commands = [], []
+
+        def put(path, value, message, blob_sha=None):
+            writes.append((path, value, blob_sha))
+            return "new"
+
+        def run(command, **kwargs):
+            commands.append(command)
+            return SimpleNamespace(returncode=dispatch_code, stdout="", stderr="refused")
+
+        with (
+            mock.patch.dict(os.environ, {"PALOMAR_ALLOW_STATE_WRITES": "1"}),
+            mock.patch.object(cli, "submission_state", return_value=record),
+            mock.patch.object(cli, "confidential_withdrawn", return_value=False),
+            mock.patch.object(cli, "read_review_priority", return_value=(list(entries), "p1")),
+            mock.patch.object(cli, "open_index",
+                              return_value=index or {"open": ["aaaaaaaaaaaa"], "_blob_sha": "i1"}),
+            mock.patch.object(cli, "gh", return_value="kim-em\n"),
+            mock.patch.object(cli, "put_state", side_effect=put),
+            mock.patch.object(cli, "run", side_effect=run),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            code = cli.prioritize_review(self.args(**overrides))
+        return code, writes, commands, out.getvalue()
+
+    def record(self, **fields):
+        return {"id": "aaaaaaaaaaaa", "status": "awaiting-review", **fields}
+
+    def test_records_the_request_and_dispatches_a_pass(self):
+        code, writes, commands, _ = self.invoke(self.record())
+        self.assertEqual(code, 0)
+        [(path, value, blob_sha)] = writes
+        self.assertEqual((path, blob_sha), (cli.REVIEW_PRIORITY_PATH, "p1"))
+        self.assertEqual(value["schema_version"], 1)
+        [entry] = value["entries"]
+        self.assertEqual((entry["id"], entry["requested_by"], entry["reason"]),
+                         ("aaaaaaaaaaaa", "kim-em", "the author asked"))
+        self.assertTrue(cli.TIMESTAMP_RE.fullmatch(entry["requested_at"]))
+        self.assertEqual(commands, [["gh", "workflow", "run", cli.REVIEW_WORKFLOW,
+                                     "--repo", cli.STATE_REPO, "--ref", "main"]])
+
+    def test_a_request_goes_behind_the_ones_already_made(self):
+        earlier = {"id": "bbbbbbbbbbbb", "requested_by": "kim-em",
+                   "requested_at": "2026-12-01T00:00:00Z", "reason": "first"}
+        _, writes, _, _ = self.invoke(self.record(), entries=[earlier])
+        self.assertEqual([entry["id"] for entry in writes[0][1]["entries"]],
+                         ["bbbbbbbbbbbb", "aaaaaaaaaaaa"])
+
+    def test_asking_twice_writes_nothing_and_still_dispatches(self):
+        existing = {"id": "aaaaaaaaaaaa", "requested_by": "kim-em",
+                    "requested_at": "2026-12-01T00:00:00Z", "reason": "first"}
+        _, writes, commands, out = self.invoke(self.record(), entries=[existing])
+        self.assertEqual(writes, [])
+        self.assertEqual(len(commands), 1)
+        self.assertIn("already priority request 1 of 1", out)
+
+    def test_an_unindexed_record_is_queued_first(self):
+        _, writes, _, _ = self.invoke(
+            self.record(), index={"open": ["cccccccccccc"], "_blob_sha": "i1"})
+        self.assertEqual([path for path, _, _ in writes],
+                         [cli.OPEN_INDEX_PATH, cli.REVIEW_PRIORITY_PATH])
+        self.assertEqual(writes[0][1]["open"], ["cccccccccccc", "aaaaaaaaaaaa"])
+        self.assertEqual(writes[0][2], "i1")
+
+    def test_only_a_submission_awaiting_review_can_be_prioritised(self):
+        for record, message in [
+            (None, "has no record"),
+            (self.record(status="review-ready"), "not awaiting-review"),
+            (self.record(status="verifying"), "not awaiting-review"),
+            (self.record(status="reviewing", review_started_at=cli.utc_now()), "already being"),
+            (self.record(review_attempts=cli.REVIEW_ATTEMPT_LIMIT), "requeue-review"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(ReviewerError, message):
+                self.invoke(record)
+
+    def test_malformed_input_is_refused_before_anything_is_read(self):
+        for overrides, message in [
+            ({"submission": "../../etc"}, "malformed"),
+            ({"reason": "   "}, "--reason"),
+            ({"reason": "x" * (cli.MAX_REVIEW_PRIORITY_REASON + 1)}, "--reason"),
+        ]:
+            with (
+                self.subTest(overrides=overrides),
+                mock.patch.object(cli, "submission_state") as read,
+                self.assertRaisesRegex(ReviewerError, message),
+            ):
+                cli.prioritize_review(self.args(**overrides))
+            read.assert_not_called()
+
+    def test_a_full_list_is_refused(self):
+        full = [{"id": f"{index:012d}", "requested_by": "kim-em",
+                 "requested_at": "2026-12-01T00:00:00Z", "reason": "r"}
+                for index in range(cli.MAX_REVIEW_PRIORITY_ENTRIES)]
+        with self.assertRaisesRegex(ReviewerError, "the most it may"):
+            self.invoke(self.record(), entries=full)
+
+    def test_without_apply_nothing_is_written_or_dispatched(self):
+        code, writes, commands, out = self.invoke(self.record(), apply=False)
+        self.assertEqual((code, writes, commands), (0, [], []))
+        self.assertIn("preview only", out)
+
+    def test_apply_needs_state_writes_to_be_asked_for(self):
+        with (
+            mock.patch.dict(os.environ, {"PALOMAR_ALLOW_STATE_WRITES": ""}),
+            self.assertRaisesRegex(ReviewerError, "PALOMAR_ALLOW_STATE_WRITES"),
+        ):
+            cli.prioritize_review(self.args())
+
+    def test_a_failed_dispatch_says_the_request_is_kept(self):
+        with self.assertRaisesRegex(ReviewerError, "the request is recorded"):
+            self.invoke(self.record(), dispatch_code=1)
+
+    def test_the_command_line(self):
+        parsed = cli.build_parser().parse_args(
+            ["prioritize", "--submission", "aaaaaaaaaaaa", "--reason", "why", "--apply"])
+        self.assertIs(parsed.func, cli.prioritize_review)
+        self.assertTrue(parsed.apply and parsed.dispatch)
+        parsed = cli.build_parser().parse_args(
+            ["prioritize", "--submission", "aaaaaaaaaaaa", "--reason", "why", "--no-dispatch"])
+        self.assertFalse(parsed.apply or parsed.dispatch)
 
 
 class ReviewTimingTests(unittest.TestCase):
