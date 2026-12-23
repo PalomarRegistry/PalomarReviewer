@@ -9996,6 +9996,85 @@ class ReviewPriorityTests(ScansThroughSubmissionState, unittest.TestCase):
         self.assertEqual(reviewed, [ids[0], ids[3], ids[1], ids[2]])
         drop.assert_called_once_with({ids[3]}, "whose review was delivered")
 
+    def pending_render_pass(self, entries, *, pass_seconds=20000, moved=None):
+        """A pass in which the third record in arrival order has its render
+        still pending when the pass first reaches it. Each review takes half
+        the recheck interval. Returns the records whose render was checked and the reviews
+        begun."""
+        rows = sorted(self.queued(4), key=lambda row: row["id"])
+        waiting = rows[2]["id"]
+        rows[2] = {**rows[2], "renderability_request": {"request_id": "a" * 32}}
+        clock = [0.0]
+        checked, reviewed = [], []
+
+        def render(record, *args, **kwargs):
+            checked.append(record)
+            if [seen["id"] for seen in checked].count(waiting) == 1 == (record["id"] == waiting):
+                if moved is not None:
+                    by_id[waiting] = {**by_id[waiting], **moved}
+                raise cli.RenderPending("The durable render request was dispatched")
+
+        def review(step):
+            if not step.apply:
+                reviewed.append(step.submission)
+                clock[0] += cli.RENDER_RECHECK_SECONDS / 2
+            return 0
+
+        by_id = {row["id"]: row for row in rows}
+        with (
+            self.reviewing(rows, review=review),
+            mock.patch.object(cli, "submission_state",
+                              side_effect=lambda ident: by_id.get(ident)),
+            mock.patch.object(cli, "recovery_state", side_effect=lambda ident: rows[2]),
+            mock.patch.object(cli, "ensure_review_renderable", side_effect=render),
+            mock.patch.object(cli, "read_review_priority", return_value=(entries, "p1")),
+            mock.patch.object(cli.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(cli, "discard_review_checkpoint"),
+            mock.patch.object(cli, "prune_review_priority"),
+            mock.patch.object(cli, "drop_review_priority"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cli.auto(self.opts(max_reviews=100, self_dispatch=False, pass_seconds=pass_seconds))
+        return waiting, [record["id"] for record in checked], checked, reviewed
+
+    def test_a_requested_render_that_was_pending_is_retried_in_the_same_pass(self):
+        """y3qyj7j19ne0 had its render dispatched at the start of a pass and
+        then waited out the whole six-hour pass, though the render finished
+        eight minutes later."""
+        ids = sorted(row["id"] for row in self.queued(4))
+        waiting, rendered, checked, reviewed = self.pending_render_pass([self.entry(ids[2])])
+        self.assertEqual(rendered, [waiting, ids[0], ids[1], waiting, ids[3]],
+                         "it comes back once the recheck interval has passed, not before")
+        self.assertEqual(reviewed, [ids[0], ids[1], waiting, ids[3]])
+        self.assertEqual(checked[3]["renderability_request"], {"request_id": "a" * 32},
+                         "the retry resumes the saved render request")
+
+    def test_an_unrequested_pending_render_waits_for_the_next_pass(self):
+        ids = sorted(row["id"] for row in self.queued(4))
+        waiting, rendered, _, reviewed = self.pending_render_pass([])
+        self.assertEqual(rendered, [ids[0], ids[1], waiting, ids[3]])
+        self.assertEqual(reviewed, [ids[0], ids[1], ids[3]])
+
+    def test_a_pending_render_retry_respects_the_pass_budget(self):
+        ids = sorted(row["id"] for row in self.queued(4))
+        # Enough for two reviews before the reserve is reached, not three.
+        budget = cli.REVIEW_RESERVE_SECONDS + cli.RENDER_RECHECK_SECONDS - 1
+        waiting, rendered, _, reviewed = self.pending_render_pass(
+            [self.entry(ids[2])], pass_seconds=budget)
+        self.assertEqual(rendered, [waiting, ids[0], ids[1]])
+        self.assertEqual(reviewed, [ids[0], ids[1]])
+
+    def test_a_pending_render_retry_is_skipped_once_its_record_moved_on(self):
+        ids = sorted(row["id"] for row in self.queued(4))
+        for moved in ({"status": "withdrawn"}, {"renderability_request": None},
+                      {"review_attempts": cli.REVIEW_ATTEMPT_LIMIT}):
+            with self.subTest(moved=moved):
+                waiting, rendered, _, reviewed = self.pending_render_pass(
+                    [self.entry(ids[2])], moved=moved)
+                self.assertEqual(rendered, [waiting, ids[0], ids[1], ids[3]],
+                                 "no second render request is made for it")
+                self.assertEqual(reviewed, [ids[0], ids[1], ids[3]])
+
     def test_the_order_function_only_reorders(self):
         rows = [{"id": name} for name in ("a", "b", "c", "d")]
         entries = [self.entry("c"), self.entry("q"), self.entry("a")]
