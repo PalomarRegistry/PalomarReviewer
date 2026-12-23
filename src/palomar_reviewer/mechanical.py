@@ -29,6 +29,11 @@ TOOLCHAIN_PROVENANCE_FIELDS = [
     "toolchain_commit", "tool_digests", "kernels", "protected_config_sha256", "bwrap_source_tag",
 ]
 BUNDLED_TOOLS = ("lake", "lean", "leanexport", "leanchecker", "nanoda_bin", "con-ron", "bwrap")
+# Lean toolchains from v4.38 no longer bundle NanoDa, so a report
+# from one records no `nanoda_bin` digest and no `nanoda` kernel. PalomarSubmission
+# decides from the toolchain whether NanoDa ran; a digest it does record is still
+# checked like every other.
+OPTIONAL_BUNDLED_TOOLS = ("nanoda_bin",)
 # The registry entry schema an ordinary record built from each report schema
 # declares. A correction follows its baseline's generation instead.
 ENTRY_SCHEMA_FOR_REPORT = {1: 3, 2: 5}
@@ -257,7 +262,7 @@ MECHANICAL_REPORT_SCHEMA = {
         "tool_digests": {
             "type": "object",
             "additionalProperties": False,
-            "required": list(BUNDLED_TOOLS),
+            "required": [name for name in BUNDLED_TOOLS if name not in OPTIONAL_BUNDLED_TOOLS],
             "properties": {name: {"type": "string", "pattern": r"^[0-9a-f]{64}$"} for name in BUNDLED_TOOLS},
         },
         "kernels": {
