@@ -10414,8 +10414,47 @@ def prune_review_priority(
         drop_review_priority(stale, "that are no longer awaiting review")
 
 
+def _due_render_retries(
+    retries: dict[str, float], entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Requested records whose deferred render is due to be looked at again.
+
+    `retries` maps a submission id to the monotonic time its pending render
+    may next be checked; every due id is taken out of it. A record comes back
+    as it is in State now, and only while it is still requested, still waiting
+    for review and still holds the render request it was deferred on, so the
+    retry resumes that durable request and never dispatches a second one. A
+    record whose stored backoff has not quite run out yet is looked at again a
+    little later; anything else is left to the next pass, which reads it anew.
+    """
+    now = time.monotonic()
+    wanted = {entry["id"] for entry in entries}
+    due = []
+    for ident in sorted(ident for ident, at in retries.items() if at <= now):
+        del retries[ident]
+        if ident not in wanted:
+            continue
+        try:
+            fresh = submission_state(ident)
+        except ReviewerError as error:
+            print(f"::warning::could not reread {ident} to resume its render: {error}",
+                  file=sys.stderr)
+            continue
+        if (
+            fresh is None or fresh.get("status") != "awaiting-review"
+            or not fresh.get("renderability_request") or _exhausted_review(fresh)
+        ):
+            continue
+        if _cooling_review(fresh):
+            retries[ident] = now + REVIEW_PRIORITY_REREAD_SECONDS
+            continue
+        due.append(fresh)
+    return due
+
+
 def review_order(
-    rows: list[dict[str, Any]], entries: list[dict[str, Any]], requested: set[str] | None = None
+    rows: list[dict[str, Any]], entries: list[dict[str, Any]], requested: set[str] | None = None,
+    render_retries: dict[str, float] | None = None,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """The pass's reviews in order, looking again for priority as it goes.
 
@@ -10425,8 +10464,17 @@ def review_order(
     pass already holds can be moved; one that became reviewable after the
     pass read the queue waits for the next pass, which a request dispatches.
     Every id requested along the way is added to `requested`.
+
+    A requested record whose Challenge render was only just dispatched used
+    to be dropped from the pass with it: the render finished minutes later,
+    and the submission then waited for the rest of a pass that can run for
+    hours. The caller records such a deferral in `render_retries`, and once
+    it is due the record is put back at the front, between reviews, as
+    `_due_render_retries` reads it. Nothing waits for it: when the rest of the
+    pass runs out first, the next pass picks it up as before.
     """
     requested = set() if requested is None else requested
+    render_retries = {} if render_retries is None else render_retries
     requested.update(entry["id"] for entry in entries)
     remaining = prioritised(rows, entries)
     read_at = time.monotonic()
@@ -10437,6 +10485,10 @@ def review_order(
             requested.update(entry["id"] for entry in entries)
             remaining = prioritised(remaining, entries)
             read_at = time.monotonic()
+        if render_retries:
+            remaining = prioritised(
+                [*_due_render_retries(render_retries, entries), *remaining], entries
+            )
         yield position, remaining.pop(0)
         position += 1
 
@@ -13093,7 +13145,9 @@ def auto(args: argparse.Namespace) -> int:
     credits_exhausted = False
     review_succeeded = False  # by a review that had been waiting for credit
     prioritised_ids: set[str] = set()
-    for position, record in review_order(to_review, priority, prioritised_ids):
+    # Requested records whose render was deferred, and when to look again.
+    render_retries: dict[str, float] = {}
+    for position, record in review_order(to_review, priority, prioritised_ids, render_retries):
         if credits_exhausted:
             continue
         if reviews_started >= args.max_reviews or position >= MAX_RENDER_CHECKS_PER_PASS:
@@ -13178,6 +13232,12 @@ def auto(args: argparse.Namespace) -> int:
                     renderability_error=None,
                     renderability_resume_failures=None,
                 )
+                if record["id"] in prioritised_ids:
+                    # A requested submission comes back in this pass, between
+                    # reviews, once the same backoff has run out; everything
+                    # else waits for the next pass, as before. The usual budget
+                    # and cap checks above apply to it when it does.
+                    render_retries[record["id"]] = time.monotonic() + RENDER_RECHECK_SECONDS
         except SourceUnavailableError as error:
             log_record_failure(
                 record, "review", error,
