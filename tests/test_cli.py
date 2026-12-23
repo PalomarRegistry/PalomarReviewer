@@ -3691,6 +3691,68 @@ class ReviewerTests(UsesCapabilities, unittest.TestCase):
                 format_checker=jsonschema.FormatChecker(),
             )
 
+    def toolchain_report_without_nanoda(self):
+        """A schema-2 report from Lean v4.38 or later, which bundles no NanoDa.
+
+        The digests and kernel list have the shape PalomarSubmission records
+        for such a toolchain: no `nanoda_bin` digest and only con-ron.
+        """
+        mechanical = self.toolchain_report()
+        mechanical["lean_toolchain"] = "leanprover/lean4:v4.38.0-rc2"
+        del mechanical["tool_digests"]["nanoda_bin"]
+        mechanical["kernels"] = [{
+            "name": "con-ron",
+            "argv": [
+                "/home/runner/.elan/toolchains/leanprover--lean4---v4.38.0-rc2/bin/con-ron",
+                "--jobs=2", "--verified",
+            ],
+        }]
+        return mechanical
+
+    def test_a_toolchain_report_without_nanoda_is_accepted(self):
+        mechanical = self.toolchain_report_without_nanoda()
+        self.assertEqual(
+            sorted(mechanical["tool_digests"]),
+            ["bwrap", "con-ron", "lake", "lean", "leanchecker", "leanexport"],
+        )
+        mechanical_evidence.validate_report_schema(mechanical)
+
+    def test_the_other_bundled_tool_digests_are_still_required_and_checked(self):
+        for name in ("lake", "lean", "leanexport", "leanchecker", "con-ron", "bwrap"):
+            mechanical = self.toolchain_report_without_nanoda()
+            del mechanical["tool_digests"][name]
+            with self.subTest(missing=name), self.assertRaisesRegex(
+                cli.ReviewerError, f"'{name}' is a required property"
+            ):
+                mechanical_evidence.validate_report_schema(mechanical)
+        malformed = self.toolchain_report()
+        malformed["tool_digests"]["nanoda_bin"] = "not-a-digest"
+        with self.assertRaisesRegex(cli.ReviewerError, "at tool_digests.nanoda_bin"):
+            mechanical_evidence.validate_report_schema(malformed)
+        unknown = self.toolchain_report_without_nanoda()
+        unknown["tool_digests"]["nanoda"] = "a" * 64
+        with self.assertRaisesRegex(cli.ReviewerError, "Additional properties"):
+            mechanical_evidence.validate_report_schema(unknown)
+
+    def test_a_toolchain_report_without_nanoda_registers_a_schema_5_record(self):
+        mechanical = self.toolchain_report_without_nanoda()
+        render = {
+            "format": "verso-html",
+            "artifact_path": ("renders/PALOMAR-2026-08-01-000012-v1/" + "a" * 64 + "/"),
+            "entrypoint": "Challenge/index.html",
+            "artifact_tree_sha256": "a" * 64,
+            "verso_commit": "b" * 40,
+            "renderer_commit": "c" * 40,
+            "bwrap_source_tag": "v0.12.0",
+            "rendered_at": "2026-08-01T12:35:00Z",
+        }
+        record = self.example_record(mechanical=mechanical, challenge_render=render)
+        self.assertEqual(record["schema_version"], 5)
+        verification = record["verification"]
+        self.assertEqual(verification["tool_digests"], mechanical["tool_digests"])
+        self.assertNotIn("nanoda_bin", verification["tool_digests"])
+        self.assertEqual([kernel["name"] for kernel in verification["kernels"]], ["con-ron"])
+
     def test_a_toolchain_report_must_be_rendered_by_the_bubblewrap_renderer(self):
         mechanical = self.toolchain_report()
         with tempfile.TemporaryDirectory() as directory:
